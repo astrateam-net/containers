@@ -7,7 +7,7 @@ variable "VERSION" {
 
 variable "DENO_VERSION" {
   // renovate: datasource=github-releases depName=denoland/deno extractVersion=^v(?<version>.*)$
-  default = "2.1.4"
+  default = "2.9.8"
 }
 
 variable "SOURCE" {
