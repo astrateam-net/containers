@@ -26,7 +26,7 @@ Images are built for `linux/amd64` and `linux/arm64`, versioned with semver tags
 | [middleware-manager](apps/middleware-manager/) | `ghcr.io/astrateam-net/middleware-manager` | `v4.5.0` |
 | [n8n-mcp](apps/n8n-mcp/) | `ghcr.io/astrateam-net/n8n-mcp` | `2.104.2` |
 | [netbox](apps/netbox/) | `ghcr.io/astrateam-net/netbox` | `4.7.6` |
-| [newt-swarm](apps/newt-swarm/) | `ghcr.io/astrateam-net/newt-swarm` | `1.20.0` |
+| [newt-swarm](apps/newt-swarm/) | `ghcr.io/astrateam-net/newt-swarm` | `1.20.1` |
 | [obsync](apps/obsync/) | `ghcr.io/astrateam-net/obsync` | `3.5.3` |
 | [orb-agent](apps/orb-agent/) | `ghcr.io/astrateam-net/orb-agent` | `2.11.0` |
 | [postgres-pgbackrest](apps/postgres-pgbackrest/) | `ghcr.io/astrateam-net/postgres-pgbackrest` | `17.8.0` |
