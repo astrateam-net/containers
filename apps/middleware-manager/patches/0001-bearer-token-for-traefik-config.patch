@@ -1,0 +1,285 @@
+diff --git a/api/server.go b/api/server.go
+index 394a2c0..589857d 100644
+--- a/api/server.go
++++ b/api/server.go
+@@ -16,6 +16,7 @@ import (
+ 	"github.com/hhftechnology/middleware-manager/api/handlers"
+ 	"github.com/hhftechnology/middleware-manager/database"
+ 	"github.com/hhftechnology/middleware-manager/services"
++	"github.com/hhftechnology/middleware-manager/util"
+ )
+ 
+ // Server represents the API server
+@@ -36,6 +37,7 @@ type Server struct {
+ 	configManager           *services.ConfigManager
+ 	configProxy             *services.ConfigProxy
+ 	traefikStaticConfigPath string
++	traefikConfigToken      string
+ }
+ 
+ // ServerConfig contains configuration options for the server
+@@ -127,6 +129,7 @@ func NewServer(dbWrapper *database.DB, config ServerConfig, configManager *servi
+ 		configManager:           configManager,
+ 		configProxy:             configProxy,
+ 		traefikStaticConfigPath: traefikStaticConfigPath,
++		traefikConfigToken:      util.SecretEnv("TRAEFIK_CONFIG_TOKEN"),
+ 		srv: &http.Server{
+ 			Addr:              ":" + config.Port,
+ 			Handler:           router,
+@@ -144,6 +147,17 @@ func NewServer(dbWrapper *database.DB, config ServerConfig, configManager *servi
+ }
+ 
+ // setupRoutes configures all the routes for the API server
++// requireTraefikToken guards the merged config (it carries every backend, header value and
++// Pangolin gateway trust token) with TRAEFIK_CONFIG_TOKEN when set: Traefik's HTTP provider
++// sends it via providers.http.headers.Authorization.
++func (s *Server) requireTraefikToken(c *gin.Context) {
++	if s.traefikConfigToken == "" || util.BearerMatches(c.GetHeader("Authorization"), s.traefikConfigToken) {
++		c.Next()
++		return
++	}
++	c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
++}
++
+ func (s *Server) setupRoutes(uiPath string) {
+ 	// Health check endpoint
+ 	s.router.GET("/health", func(c *gin.Context) {
+@@ -279,7 +293,7 @@ func (s *Server) setupRoutes(uiPath string) {
+ 
+ 		// Config Proxy Routes - Proxies Pangolin config with MW-manager additions
+ 		// This endpoint is designed for Traefik's HTTP provider
+-		api.GET("/traefik-config", s.proxyHandler.GetTraefikConfig)
++		api.GET("/traefik-config", s.requireTraefikToken, s.proxyHandler.GetTraefikConfig)
+ 		api.POST("/traefik-config/invalidate", s.proxyHandler.InvalidateCache)
+ 		api.GET("/traefik-config/status", s.proxyHandler.GetProxyStatus)
+ 	}
+@@ -289,7 +303,7 @@ func (s *Server) setupRoutes(uiPath string) {
+ 	v1 := s.router.Group("/api/v1")
+ 	{
+ 		// Config Proxy endpoint - replaces Pangolin's /api/v1/traefik-config
+-		v1.GET("/traefik-config", s.proxyHandler.GetTraefikConfig)
++		v1.GET("/traefik-config", s.requireTraefikToken, s.proxyHandler.GetTraefikConfig)
+ 		v1.POST("/traefik-config/invalidate", s.proxyHandler.InvalidateCache)
+ 		v1.GET("/traefik-config/status", s.proxyHandler.GetProxyStatus)
+ 	}
+diff --git a/api/traefik_token_test.go b/api/traefik_token_test.go
+new file mode 100644
+index 0000000..89a4c6c
+--- /dev/null
++++ b/api/traefik_token_test.go
+@@ -0,0 +1,38 @@
++package api
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/gin-gonic/gin"
++)
++
++func TestRequireTraefikToken(t *testing.T) {
++	gin.SetMode(gin.TestMode)
++	cases := []struct {
++		token  string
++		header string
++		want   int
++	}{
++		{"", "", http.StatusOK},
++		{"s3cret", "Bearer s3cret", http.StatusOK},
++		{"s3cret", "", http.StatusUnauthorized},
++		{"s3cret", "Bearer wrong", http.StatusUnauthorized},
++	}
++	for _, c := range cases {
++		s := &Server{traefikConfigToken: c.token}
++		r := gin.New()
++		r.GET("/api/v1/traefik-config", s.requireTraefikToken, func(ctx *gin.Context) { ctx.Status(http.StatusOK) })
++
++		req := httptest.NewRequest(http.MethodGet, "/api/v1/traefik-config", nil)
++		if c.header != "" {
++			req.Header.Set("Authorization", c.header)
++		}
++		w := httptest.NewRecorder()
++		r.ServeHTTP(w, req)
++		if w.Code != c.want {
++			t.Errorf("token=%q header=%q: got %d, want %d", c.token, c.header, w.Code, c.want)
++		}
++	}
++}
+diff --git a/services/config_proxy.go b/services/config_proxy.go
+index abfcb3c..1054ec0 100644
+--- a/services/config_proxy.go
++++ b/services/config_proxy.go
+@@ -16,6 +16,7 @@ import (
+ 
+ 	"github.com/hhftechnology/middleware-manager/database"
+ 	"github.com/hhftechnology/middleware-manager/models"
++	"github.com/hhftechnology/middleware-manager/util"
+ )
+ 
+ // ProxiedTraefikConfig represents the full Traefik config structure (JSON format)
+@@ -132,6 +133,7 @@ type ConfigProxy struct {
+ 	db            *database.DB
+ 	configManager *ConfigManager
+ 	pangolinURL   string
++	pangolinToken string
+ 	httpClient    *http.Client
+ 
+ 	// Caching
+@@ -147,6 +149,7 @@ func NewConfigProxy(db *database.DB, configManager *ConfigManager, pangolinURL s
+ 		db:            db,
+ 		configManager: configManager,
+ 		pangolinURL:   pangolinURL,
++		pangolinToken: util.SecretEnv("PANGOLIN_CONFIG_TOKEN"),
+ 		httpClient:    HTTPClientWithTimeout(10 * time.Second),
+ 		cacheDuration: 5 * time.Second, // Match typical Traefik poll interval
+ 	}
+@@ -231,7 +234,15 @@ func (cp *ConfigProxy) fetchPangolinConfig() (*ProxiedTraefikConfig, error) {
+ 		log.Printf("Fetching Pangolin config from: %s", url)
+ 	}
+ 
+-	resp, err := cp.httpClient.Get(url)
++	req, err := http.NewRequest(http.MethodGet, url, nil)
++	if err != nil {
++		return nil, fmt.Errorf("failed to create request: %w", err)
++	}
++	if cp.pangolinToken != "" {
++		req.Header.Set("Authorization", "Bearer "+cp.pangolinToken)
++	}
++
++	resp, err := cp.httpClient.Do(req)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("HTTP request failed: %w", err)
+ 	}
+diff --git a/services/pangolin_fetcher.go b/services/pangolin_fetcher.go
+index 050f84d..2891a6c 100644
+--- a/services/pangolin_fetcher.go
++++ b/services/pangolin_fetcher.go
+@@ -12,6 +12,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/hhftechnology/middleware-manager/models"
++	"github.com/hhftechnology/middleware-manager/util"
+ 	"golang.org/x/sync/singleflight"
+ )
+ 
+@@ -22,6 +23,7 @@ import (
+ // - Connection pooling via shared HTTP client
+ type PangolinFetcher struct {
+ 	config       models.DataSourceConfig
++	token        string
+ 	httpClient   *http.Client
+ 	singleflight singleflight.Group
+ 	lastFetch    time.Time
+@@ -40,6 +42,7 @@ func NewPangolinFetcher(config models.DataSourceConfig) *PangolinFetcher {
+ 
+ 	return &PangolinFetcher{
+ 		config:      config,
++		token:       util.SecretEnv("PANGOLIN_CONFIG_TOKEN"),
+ 		httpClient:  httpClient,
+ 		minInterval: 5 * time.Second, // Rate limit: minimum 5 seconds between fetches
+ 	}
+@@ -111,8 +114,10 @@ func (f *PangolinFetcher) fetchTraefikConfig(ctx context.Context) (*models.Pango
+ 
+ 	req.Header.Set("Content-Type", "application/json")
+ 
+-	// Add basic auth if configured
+-	if f.config.BasicAuth.Username != "" {
++	// Pangolin's traefik.config_token takes precedence over basic auth
++	if f.token != "" {
++		req.Header.Set("Authorization", "Bearer "+f.token)
++	} else if f.config.BasicAuth.Username != "" {
+ 		req.SetBasicAuth(f.config.BasicAuth.Username, f.config.BasicAuth.Password)
+ 	}
+ 
+diff --git a/util/config_token.go b/util/config_token.go
+new file mode 100644
+index 0000000..571b00f
+--- /dev/null
++++ b/util/config_token.go
+@@ -0,0 +1,31 @@
++package util
++
++import (
++	"crypto/subtle"
++	"log"
++	"os"
++	"strings"
++)
++
++// SecretEnv returns the value of the env var name, or the trimmed contents of the
++// file named by name_FILE (e.g. a Docker secret). An unreadable _FILE is fatal so a
++// misconfigured secret never silently disables the check it feeds.
++func SecretEnv(name string) string {
++	if v := os.Getenv(name); v != "" {
++		return v
++	}
++	path := os.Getenv(name + "_FILE")
++	if path == "" {
++		return ""
++	}
++	b, err := os.ReadFile(path)
++	if err != nil {
++		log.Fatalf("failed to read %s_FILE: %v", name, err)
++	}
++	return strings.TrimSpace(string(b))
++}
++
++// BearerMatches reports, in constant time, whether header is exactly "Bearer <token>".
++func BearerMatches(header, token string) bool {
++	return subtle.ConstantTimeCompare([]byte(header), []byte("Bearer "+token)) == 1
++}
+diff --git a/util/config_token_test.go b/util/config_token_test.go
+new file mode 100644
+index 0000000..2d27dbe
+--- /dev/null
++++ b/util/config_token_test.go
+@@ -0,0 +1,48 @@
++package util
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestSecretEnv(t *testing.T) {
++	t.Setenv("MWM_TEST_TOKEN", "")
++	t.Setenv("MWM_TEST_TOKEN_FILE", "")
++	if got := SecretEnv("MWM_TEST_TOKEN"); got != "" {
++		t.Fatalf("unset: got %q", got)
++	}
++
++	path := filepath.Join(t.TempDir(), "token")
++	if err := os.WriteFile(path, []byte("from-file\n"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("MWM_TEST_TOKEN_FILE", path)
++	if got := SecretEnv("MWM_TEST_TOKEN"); got != "from-file" {
++		t.Fatalf("file: got %q", got)
++	}
++
++	t.Setenv("MWM_TEST_TOKEN", "from-env")
++	if got := SecretEnv("MWM_TEST_TOKEN"); got != "from-env" {
++		t.Fatalf("env wins: got %q", got)
++	}
++}
++
++func TestBearerMatches(t *testing.T) {
++	cases := []struct {
++		header string
++		want   bool
++	}{
++		{"Bearer s3cret", true},
++		{"Bearer s3cre", false},
++		{"Bearer s3cret ", false},
++		{"bearer s3cret", false},
++		{"Basic s3cret", false},
++		{"", false},
++	}
++	for _, c := range cases {
++		if got := BearerMatches(c.header, "s3cret"); got != c.want {
++			t.Errorf("BearerMatches(%q) = %v, want %v", c.header, got, c.want)
++		}
++	}
++}
