@@ -60,8 +60,29 @@ starts after container init, not racing it. Neither talks to the other directly;
 they only need the shared netns so Traefik's `:80/:443` land where `wg0` lives.
 Both simply retry until the external Pangolin answers, so no readiness gate is
 needed. If either dies, s6 restarts just that one. The `HEALTHCHECK`
-([`healthcheck.sh`](rootfs/usr/bin/healthcheck.sh)) is green only when **both**
-report `up`.
+([`healthcheck.sh`](rootfs/usr/bin/healthcheck.sh)) is green only when both are
+`up`, Gerbil serves `:3004/healthz` (it starts its HTTP server only after loading
+its config) and Traefik answers `/ping` on `:80` — the mounted config must enable
+`ping` on an `:80` entrypoint.
+
+### Traefik plugins are baked in
+
+Badger and the CrowdSec bouncer ship under `/plugins-local/src/<moduleName>` and
+are loaded as `experimental.localPlugins` — no download at start. A remote
+`experimental.plugins` entry is fetched on every start; a boot-time DNS miss
+leaves Traefik up without the plugin, rejecting every router that uses it (404 on
+all hosts, container still healthy). Declare them in the mounted config as:
+
+```yaml
+experimental:
+  localPlugins:
+    badger:
+      moduleName: github.com/fosrl/badger
+    crowdsec:
+      moduleName: github.com/maxlerebourg/crowdsec-bouncer-traefik-plugin
+```
+
+Bumping a plugin means rebuilding the image.
 
 ## Configuration: where the two services' settings go
 
@@ -101,17 +122,16 @@ No Node runtime — Pangolin is external.
 
 ### Versions (all `docker-bake.hcl` variables, Renovate-tracked)
 
-| Variable | Tracks | Datasource | Default |
-|---|---|---|---|
-| `VERSION` | Gerbil (also the image tag) | `docker` → `ghcr.io/fosrl/gerbil` | `1.4.2` |
-| `TRAEFIK_VERSION` | Traefik binary | `docker` → `traefik` | `v3.6.22` |
-| `S6_OVERLAY_VERSION` | s6-overlay | `github-releases` → `just-containers/s6-overlay` | `3.2.3.0` |
+| Variable | Tracks | Datasource |
+|---|---|---|
+| `VERSION` | Gerbil (also the image tag) | `docker` → `ghcr.io/fosrl/gerbil` |
+| `TRAEFIK_VERSION` | Traefik binary | `docker` → `traefik` |
+| `S6_OVERLAY_VERSION` | s6-overlay | `github-releases` → `just-containers/s6-overlay` |
+| `BADGER_VERSION` | Pangolin's Badger plugin | `github-tags` → `fosrl/badger` |
+| `CROWDSEC_PLUGIN_VERSION` | CrowdSec bouncer plugin | `github-tags` → `maxlerebourg/crowdsec-bouncer-traefik-plugin` |
 
-Traefik is pinned to the **3.6 line** to match the proven standalone
-`traefik_config.yml` (badger plugin, entrypoints); a jump to 3.7.x should be a
-deliberate, separate change. Each version is overridable ad-hoc
-(`TRAEFIK_VERSION=v3.7.6 docker buildx bake …`) — the same mechanism Renovate
-uses when it edits the `default = "…"` line.
+Traefik tracks the version Pangolin's reference compose pins; take a new Traefik
+minor only together with the Pangolin release that adopts it.
 
 ```bash
 mise run local-build gerbil-traefik-s6   # build + container-structure-test
@@ -213,8 +233,8 @@ services:
 ### How to verify it is doing the right thing
 
 - **Both processes up:** `docker ps` shows the container `healthy` (the
-  healthcheck is green only when `s6-svstat` reports both `gerbil` and `traefik`
-  as `up`).
+  healthcheck is green only when both longruns are `up`, Gerbil has its config
+  and Traefik answers `/ping` — so it stays unhealthy while Pangolin is absent).
 - **Shared network namespace (the whole point):** inside the *one* container you
   should see both Gerbil's `wg0` and Traefik's listeners:
   ```bash

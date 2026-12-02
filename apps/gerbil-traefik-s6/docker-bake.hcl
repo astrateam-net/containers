@@ -10,12 +10,22 @@ variable "VERSION" {
 # stack pins in its own compose.
 variable "TRAEFIK_VERSION" {
   // renovate: datasource=docker depName=traefik
-  default = "v3.8.0"
+  default = "v3.7.20"
 }
 
 variable "S6_OVERLAY_VERSION" {
   // renovate: datasource=github-releases depName=just-containers/s6-overlay versioning=loose extractVersion=^v(?<version>.+)$
   default = "3.2.3.2"
+}
+
+variable "BADGER_VERSION" {
+  // renovate: datasource=github-tags depName=fosrl/badger
+  default = "v1.8.0"
+}
+
+variable "CROWDSEC_PLUGIN_VERSION" {
+  // renovate: datasource=github-tags depName=maxlerebourg/crowdsec-bouncer-traefik-plugin
+  default = "v1.8.2"
 }
 
 variable "SOURCE" {
@@ -29,9 +39,11 @@ group "default" {
 target "image" {
   inherits = ["docker-metadata-action"]
   args = {
-    VERSION            = "${VERSION}"
-    TRAEFIK_VERSION    = "${TRAEFIK_VERSION}"
-    S6_OVERLAY_VERSION = "${S6_OVERLAY_VERSION}"
+    VERSION                 = "${VERSION}"
+    TRAEFIK_VERSION         = "${TRAEFIK_VERSION}"
+    S6_OVERLAY_VERSION      = "${S6_OVERLAY_VERSION}"
+    BADGER_VERSION          = "${BADGER_VERSION}"
+    CROWDSEC_PLUGIN_VERSION = "${CROWDSEC_PLUGIN_VERSION}"
   }
   labels = {
     "org.opencontainers.image.source" = "${SOURCE}"

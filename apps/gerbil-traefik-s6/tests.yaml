@@ -23,6 +23,12 @@ fileExistenceTests:
     path: /etc/s6-overlay/s6-rc.d/traefik/run
     shouldExist: true
     permissions: "-rwxr-xr-x"
+  - name: badger local plugin
+    path: /plugins-local/src/github.com/fosrl/badger/.traefik.yml
+    shouldExist: true
+  - name: crowdsec local plugin
+    path: /plugins-local/src/github.com/maxlerebourg/crowdsec-bouncer-traefik-plugin/.traefik.yml
+    shouldExist: true
   - name: healthcheck
     path: /usr/bin/healthcheck.sh
     shouldExist: true
