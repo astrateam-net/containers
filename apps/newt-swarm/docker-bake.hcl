@@ -13,12 +13,13 @@ variable "VERSION" {
 # SOURCE_REF is the git ref (branch, tag, or SHA) on the fork to build from.
 # Pinned to a SHA on swarm-v1.20.1 (= upstream tag v1.20.1 + our feature
 # commits: cluster-wide Swarm discovery reported by the Raft leader only,
+# Docker events coalesced into one debounced, sequential container-list send,
 # ported to the moby/moby Docker SDK, plus PREFER_ENDPOINT env-var support). This isolates our changes
 # against a known-good release; the dev-based branch on the fork is for the
 # upstream PR only. Bump this SHA when rebasing onto a newer upstream tag or
 # adding fork commits.
 variable "SOURCE_REF" {
-  default = "df9934db90c6a20a6b2b80cff2db7c9a48f29cd1"
+  default = "4715e25772f025296f00ae4a18b418e932bf1d31"
 }
 
 variable "SOURCE" {
