@@ -1,0 +1,17 @@
+# Container Structure Test: the binary needs a Pangolin to do anything useful, so assert assembly.
+schemaVersion: "2.0.0"
+
+fileExistenceTests:
+  - name: binary
+    path: /app/middleware-manager
+    shouldExist: true
+    permissions: "-rwxr-xr-x"
+  - name: ui build
+    path: /app/ui/dist/index.html
+    shouldExist: true
+  - name: middleware templates
+    path: /app/config/templates.yaml
+    shouldExist: true
+  - name: migrations
+    path: /app/database/migrations.sql
+    shouldExist: true
