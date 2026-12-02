@@ -28,8 +28,10 @@ FROM ghcr.io/fosrl/gerbil:${VERSION} AS runner
 
 ARG TARGETARCH
 ARG S6_OVERLAY_VERSION
+ARG BADGER_VERSION
+ARG CROWDSEC_PLUGIN_VERSION
 
-# ca-certificates: Traefik ACME + badger plugin fetch over HTTPS.
+# ca-certificates: Traefik ACME + upstream HTTPS.
 # xz: busybox tar needs it to unpack the s6-overlay tarballs.
 RUN apk add --no-cache ca-certificates xz
 
@@ -50,6 +52,19 @@ RUN set -eu; \
     tar -C / -Jxpf /tmp/s6-arch.tar.xz; \
     rm /tmp/s6-*.tar.xz; \
     ln -s /run /var/run
+
+# Traefik plugins as localPlugins: a remote plugin is downloaded on every start, and a
+# boot-time DNS miss leaves Traefik running without it, rejecting every router that
+# uses it. Traefik reads them from ./plugins-local/src/<moduleName>; the traefik run
+# script cds to / for that.
+RUN set -eu; \
+    fetch() { \
+      mkdir -p "/plugins-local/src/github.com/$1"; \
+      wget -qO- "https://github.com/$1/archive/refs/tags/$2.tar.gz" \
+        | tar -xz --strip-components=1 -C "/plugins-local/src/github.com/$1"; \
+    }; \
+    fetch fosrl/badger "${BADGER_VERSION}"; \
+    fetch maxlerebourg/crowdsec-bouncer-traefik-plugin "${CROWDSEC_PLUGIN_VERSION}"
 
 COPY rootfs /
 RUN chmod +x \
@@ -78,6 +93,6 @@ EXPOSE 80 443 3004 8080 51820/udp 21820/udp
 # reference stack's /var/config mount).
 VOLUME /var/config
 
-HEALTHCHECK --interval=10s --timeout=5s CMD /usr/bin/healthcheck.sh
+HEALTHCHECK --interval=10s --timeout=5s --start-period=60s CMD /usr/bin/healthcheck.sh
 
 ENTRYPOINT ["/init"]

@@ -3,4 +3,5 @@
 # mounted at /etc/traefik, exactly as in the standalone reference stack, so it
 # is NOT baked into the image. Env like CLOUDFLARE_DNS_API_TOKEN is inherited
 # via with-contenv.
+cd / || exit 1
 exec /usr/local/bin/traefik --configFile="${TRAEFIK_CONFIG_FILE:-/etc/traefik/traefik_config.yml}"
