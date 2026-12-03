@@ -2,7 +2,7 @@
 """Wire LLDP-neighbour -> NetBox Cable discovery into the installed device-discovery.
 
 Additive modules are dropped in by the Dockerfile (device_discovery/cable.py,
-custom_napalm/_neighbors.py). This script makes the four count-verified in-place
+custom_napalm/_neighbors.py). This script makes the count-verified in-place
 edits that connect them to the pipeline:
 
   1. custom_napalm/mikrotik_routeros.py  — import parse_neighbors + add the
@@ -16,7 +16,7 @@ edits that connect them to the pipeline:
 
 Every edit is anchored on exact upstream text and asserts EXACTLY ONE match. If an
 upstream version bump drifts an anchor, the build FAILS here instead of shipping a
-half-wired image (same discipline as patch/apply.py for the SNMP fix).
+half-wired image.
 
 Usage: apply_cables.py <device_discovery_dir> <custom_napalm_dir>
 """
@@ -55,17 +55,7 @@ def main() -> None:
     )
     patch(
         driver,
-        "        try:\n"
-        "            return _parse_vlans(raw)\n"
-        "        except Exception:\n"
-        '            logger.debug("Failed to parse \'interface vlan print\'", exc_info=True)\n'
-        "            return {}\n",
-        "        try:\n"
-        "            return _parse_vlans(raw)\n"
-        "        except Exception:\n"
-        '            logger.debug("Failed to parse \'interface vlan print\'", exc_info=True)\n'
-        "            return {}\n"
-        "\n"
+        "    def get_vlans(self) -> dict:\n",
         '    def get_lldp_neighbors_detail(self, interface: str = "") -> dict:\n'
         '        """\n'
         "        Return point-to-point LLDP neighbours for physical-cable discovery.\n"
@@ -86,44 +76,17 @@ def main() -> None:
         "            return {}\n"
         "        if interface:\n"
         "            return {interface: result[interface]} if interface in result else {}\n"
-        "        return result\n",
+        "        return result\n"
+        "\n"
+        "    def get_vlans(self) -> dict:\n",
         label="driver getter",
-    )
-
-    # --- 1b. Driver: stop clobbering SNMP interface descriptions -----------------
-    # get_interfaces() hardcoded description="" — on the proto's `optional string
-    # description` an empty string is a PRESENT value, so Diode overwrites the
-    # description snmp_discovery set from ifAlias (the RouterOS port comment).
-    # Drop the key: the field goes out absent (None), Diode PATCH leaves the
-    # existing value untouched, and snmp_discovery stays the single owner of
-    # interface descriptions. No more device-vs-snmp clobber cycle.
-    patch(
-        driver,
-        "            result[name] = {\n"
-        '                "is_up": row["is_up"],\n'
-        '                "is_enabled": row["is_enabled"],\n'
-        '                "description": "",\n'
-        '                "last_flapped": -1.0,\n'
-        '                "mtu": row["mtu"],\n'
-        '                "speed": -1.0,\n'
-        '                "mac_address": row["mac_address"],\n'
-        "            }\n",
-        "            result[name] = {\n"
-        '                "is_up": row["is_up"],\n'
-        '                "is_enabled": row["is_enabled"],\n'
-        '                "last_flapped": -1.0,\n'
-        '                "mtu": row["mtu"],\n'
-        '                "speed": -1.0,\n'
-        '                "mac_address": row["mac_address"],\n'
-        "            }\n",
-        label="driver: drop empty description (no SNMP clobber)",
     )
 
     # --- 2. Options model: discover_cables + cable_peer_pattern -------------------
     models = dd / "policy" / "models.py"
     patch(
         models,
-        "\n\n\nclass Config(BaseModel):",
+        "\n\n\nclass Config(",
         "\n"
         "    discover_cables: bool = Field(\n"
         "        default=False,\n"
@@ -142,7 +105,7 @@ def main() -> None:
         '            "NAS that also speak LLDP. Default None (all peers)."\n'
         "        ),\n"
         "    )\n"
-        "\n\nclass Config(BaseModel):",
+        "\n\nclass Config(",
         label="Options fields",
     )
 

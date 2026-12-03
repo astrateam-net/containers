@@ -1,15 +1,9 @@
 schemaVersion: "2.0.0"
 
-# Structural tests for the orb-agent overlay. The agent needs a live config
-# (MQTT/diode targets, policies) to actually run discovery, so we don't boot it
-# here — we verify the overlay is intact: the stock backends survive untouched
-# and our patched snmp-discovery is the one that shipped.
-
 fileExistenceTests:
-  - name: patched snmp-discovery backend (Go)
+  - name: snmp-discovery (inherited)
     path: /usr/local/bin/snmp-discovery
     shouldExist: true
-    permissions: "-rwxr-xr-x"
   - name: orb-agent core (inherited)
     path: /usr/local/bin/orb-agent
     shouldExist: true
@@ -24,13 +18,11 @@ fileExistenceTests:
     shouldExist: true
 
 commandTests:
-  # Proof-of-patch: the build stamps "<version>+astra-routeros-tolerant" into
-  # snmp-discovery's go:embed'd BUILD_VERSION.txt, so the marker survives
-  # -s -w -trimpath. Its presence proves OUR binary replaced the stock one.
-  # (busybox grep reads the binary as text, so a plain grep -q matches.)
-  - name: snmp-discovery carries the RouterOS-tolerant patch
-    command: grep
-    args: ["-q", "astra-routeros-tolerant", "/usr/local/bin/snmp-discovery"]
+  - name: cable discovery wired into device-discovery
+    command: python3
+    args:
+      - -c
+      - "from device_discovery.policy.models import Options; import device_discovery.cable; from custom_napalm.mikrotik_routeros import ROSDriver as D; assert 'discover_cables' in Options.model_fields; assert hasattr(D, 'get_lldp_neighbors_detail')"
     exitCode: 0
 
 metadataTest:
