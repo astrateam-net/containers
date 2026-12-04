@@ -77,8 +77,11 @@ if [ -z "${FULL_CRON}" ] && [ -z "${INCR_CRON}" ]; then
     exec sleep infinity
 fi
 
-# Export resolved env so cron jobs inherit it
-env | grep -E '^(MYSQL_|S3_|BACKUP_|LSN_DIR=)' | sort > /etc/environment.backup
+# crond starts jobs with an empty environment. `export -p` writes `declare -x` lines that
+# bash re-exports when sourced, quoted so secrets survive; plain `env` output did neither.
+umask 077
+export -p | grep -E '^declare -x (MYSQL_|S3_|BACKUP_|LSN_DIR=)' > /etc/environment.backup
+umask 022
 
 {
     echo "SHELL=/bin/bash"
