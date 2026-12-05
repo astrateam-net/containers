@@ -2,12 +2,12 @@ target "docker-metadata-action" {}
 
 variable "VERSION" {
   // renovate: datasource=deb depName=postgresql-18-cron repositoryUrl=https://apt.postgresql.org/pub/repos/apt?suite=trixie-pgdg&components=main extractVersion=^(?<version>\d+\.\d+\.\d+)
-  default = "1.6.7"
+  default = "1.6.8"
 }
 
 variable "EXT_VERSION" {
   // renovate: datasource=deb depName=postgresql-18-cron repositoryUrl=https://apt.postgresql.org/pub/repos/apt?suite=trixie-pgdg&components=main
-  default = "1.6.7-3.pgdg13+1"
+  default = "1.6.8-2.pgdg13+1"
 }
 
 // Must match the major version and distro of the operand image the Cluster
