@@ -54,10 +54,10 @@ index dca15bd..d105073 100644
  
 diff --git a/packages/cmd/agent_cert_routeros.go b/packages/cmd/agent_cert_routeros.go
 new file mode 100644
-index 0000000..e46f9f1
+index 0000000..a1e76ff
 --- /dev/null
 +++ b/packages/cmd/agent_cert_routeros.go
-@@ -0,0 +1,368 @@
+@@ -0,0 +1,371 @@
 +package cmd
 +
 +import (
@@ -267,6 +267,7 @@ index 0000000..e46f9f1
 +	ID          string `json:".id"`
 +	Name        string `json:"name"`
 +	Certificate string `json:"certificate"`
++	Dynamic     string `json:"dynamic"`
 +}
 +
 +func (c *routerOSClient) certificates() ([]routerOSCertificate, error) {
@@ -277,7 +278,7 @@ index 0000000..e46f9f1
 +
 +func (c *routerOSClient) services() ([]routerOSService, error) {
 +	var services []routerOSService
-+	err := c.do(http.MethodGet, "/ip/service", url.Values{".proplist": {".id,name,certificate"}}, nil, &services)
++	err := c.do(http.MethodGet, "/ip/service", url.Values{".proplist": {".id,name,certificate,dynamic"}}, nil, &services)
 +	return services, err
 +}
 +
@@ -292,8 +293,9 @@ index 0000000..e46f9f1
 +	return c.do(http.MethodPost, "/certificate/import", nil, body, nil)
 +}
 +
++// The serial is written byte by byte, as RouterOS and Infisical show it, leading zero included.
 +func routerOSSerialName(prefix string, serial *big.Int) string {
-+	return prefix + "-" + serial.Text(16)
++	return prefix + "-" + hex.EncodeToString(serial.Bytes())
 +}
 +
 +func fingerprintSHA256(cert *x509.Certificate) string {
@@ -365,7 +367,8 @@ index 0000000..e46f9f1
 +	for _, wanted := range target.Services {
 +		found := false
 +		for _, service := range services {
-+			if service.Name != wanted {
++			// Each open connection to a service is listed as a dynamic entry with its name.
++			if service.Name != wanted || service.Dynamic == "true" {
 +				continue
 +			}
 +			found = true
@@ -428,10 +431,10 @@ index 0000000..e46f9f1
 +}
 diff --git a/packages/cmd/agent_cert_routeros_test.go b/packages/cmd/agent_cert_routeros_test.go
 new file mode 100644
-index 0000000..96572d5
+index 0000000..efe9727
 --- /dev/null
 +++ b/packages/cmd/agent_cert_routeros_test.go
-@@ -0,0 +1,376 @@
+@@ -0,0 +1,403 @@
 +package cmd
 +
 +import (
@@ -467,11 +470,12 @@ index 0000000..96572d5
 +}
 +
 +type fakeRouterOS struct {
-+	mu       sync.Mutex
-+	nextID   int
-+	certs    []*fakeRouterOSCertificate
-+	services map[string]*routerOSService
-+	writes   []string
++	mu          sync.Mutex
++	nextID      int
++	certs       []*fakeRouterOSCertificate
++	services    map[string]*routerOSService
++	connections []routerOSService
++	writes      []string
 +}
 +
 +func newFakeRouterOS(t *testing.T) (*fakeRouterOS, string) {
@@ -538,6 +542,7 @@ index 0000000..96572d5
 +		for _, s := range r.services {
 +			out = append(out, *s)
 +		}
++		out = append(out, r.connections...)
 +		_ = json.NewEncoder(w).Encode(out)
 +	case req.Method == http.MethodPost && req.URL.Path == "/rest/certificate/import":
 +		block, _ := pem.Decode([]byte(body["pem"]))
@@ -572,6 +577,12 @@ index 0000000..96572d5
 +		_, _ = w.Write([]byte(`[]`))
 +	case req.Method == http.MethodPatch && strings.HasPrefix(req.URL.Path, "/rest/ip/service/"):
 +		id := strings.TrimPrefix(req.URL.Path, "/rest/ip/service/")
++		for _, c := range r.connections {
++			if c.ID == id {
++				http.Error(w, `{"detail":"failure: this is configured elsewhere","error":400,"message":"Bad Request"}`, http.StatusBadRequest)
++				return
++			}
++		}
 +		for _, s := range r.services {
 +			if s.ID == id {
 +				s.Certificate = body["certificate"]
@@ -633,10 +644,10 @@ index 0000000..96572d5
 +
 +func TestRouterOSDeploy_InstallsCertificateAndRetiresPrevious(t *testing.T) {
 +	router, routerURL := newFakeRouterOS(t)
-+	router.add("dns-1", otherTestCertificate(t, 1), true)
++	router.add("dns-01", otherTestCertificate(t, 1), true)
 +	router.add("dns-ca-manual", otherTestCertificate(t, 2), false)
 +	router.add("letsencrypt", otherTestCertificate(t, 3), true)
-+	router.services["www-ssl"].Certificate = "dns-1"
++	router.services["www-ssl"].Certificate = "dns-01"
 +
 +	cfg := newRouterOSTestConfig(t, routerURL)
 +	chain := newPKCS12TestChain(t, time.Now().Add(90*24*time.Hour))
@@ -667,14 +678,14 @@ index 0000000..96572d5
 +
 +func TestRouterOSDeploy_KeepsPreviousCertificateAnotherServiceUses(t *testing.T) {
 +	router, routerURL := newFakeRouterOS(t)
-+	router.add("dns-1", otherTestCertificate(t, 1), true)
-+	router.services["api-ssl"].Certificate = "dns-1"
++	router.add("dns-01", otherTestCertificate(t, 1), true)
++	router.services["api-ssl"].Certificate = "dns-01"
 +
 +	cfg := newRouterOSTestConfig(t, routerURL)
 +	require.NoError(t, newTestRouterOSClient(t, cfg).deploy(cfg.RouterOS, newRouterOSTestMaterial(t, cfg, newPKCS12TestChain(t, time.Now().Add(90*24*time.Hour)))))
 +
-+	assert.Contains(t, router.names(), "dns-1")
-+	assert.Equal(t, "dns-1", router.services["api-ssl"].Certificate)
++	assert.Contains(t, router.names(), "dns-01")
++	assert.Equal(t, "dns-01", router.services["api-ssl"].Certificate)
 +}
 +
 +func TestRouterOSDeploy_RefusesCertificateImportedUnderAnotherName(t *testing.T) {
@@ -688,6 +699,25 @@ index 0000000..96572d5
 +	require.Error(t, err)
 +	assert.Contains(t, err.Error(), "imported-by-hand")
 +	assert.Empty(t, router.writes)
++}
++
++func TestRouterOSDeploy_SkipsDynamicConnectionEntries(t *testing.T) {
++	router, routerURL := newFakeRouterOS(t)
++	router.connections = append(router.connections, routerOSService{ID: router.newID(), Name: "www-ssl", Dynamic: "true"})
++	cfg := newRouterOSTestConfig(t, routerURL)
++
++	require.NoError(t, newTestRouterOSClient(t, cfg).deploy(cfg.RouterOS, newRouterOSTestMaterial(t, cfg, newPKCS12TestChain(t, time.Now().Add(90*24*time.Hour)))))
++	assert.Equal(t, "dns-1234", router.services["www-ssl"].Certificate)
++}
++
++func TestRouterOSSerialName_KeepsLeadingZero(t *testing.T) {
++	serial, _ := new(big.Int).SetString("086980fa343a026ded9c62b0e39340b9", 16)
++	assert.Equal(t, "dns-htz-086980fa343a026ded9c62b0e39340b9", routerOSSerialName("dns-htz", serial))
++
++	ours := routerOSCertificate{Name: "dns-htz-086980fa343a026ded9c62b0e39340b9", SerialNumber: "086980fa343a026ded9c62b0e39340b9"}
++	assert.True(t, isAgentRouterOSCertificate("dns-htz", ours))
++	ours.Name = "dns-htz-86980fa343a026ded9c62b0e39340b9"
++	assert.False(t, isAgentRouterOSCertificate("dns-htz", ours))
 +}
 +
 +func TestRouterOSDeploy_UnknownServiceFails(t *testing.T) {
