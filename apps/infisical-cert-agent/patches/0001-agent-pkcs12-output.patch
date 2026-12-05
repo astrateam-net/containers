@@ -1,0 +1,596 @@
+diff --git a/packages/cmd/agent.go b/packages/cmd/agent.go
+index 5159bb2..5999696 100644
+--- a/packages/cmd/agent.go
++++ b/packages/cmd/agent.go
+@@ -276,6 +276,12 @@ type AgentCertificateConfig struct {
+ 			Permission string `yaml:"permission,omitempty"`
+ 			OmitRoot   *bool  `yaml:"omit-root,omitempty"`
+ 		} `yaml:"chain,omitempty"`
++		PKCS12 struct {
++			Path         string `yaml:"path,omitempty"`
++			Permission   string `yaml:"permission,omitempty"`
++			PasswordEnv  string `yaml:"password-env,omitempty"`
++			PasswordFile string `yaml:"password-file,omitempty"`
++		} `yaml:"pkcs12,omitempty"`
+ 	} `yaml:"file-output,omitempty"`
+ }
+ 
+@@ -2197,6 +2203,10 @@ func validateCertificateSourceConfig(version string, certificates *[]AgentCertif
+ 			log.Warn().Msgf("certificate %d: 'file-output.chain' is ignored when 'combine-certificate-chain' is true because the chain is written to 'certificate.path'. The agent will not update or remove %s", certIndex, cert.FileConfig.Chain.Path)
+ 		}
+ 
++		if err := validatePKCS12Output(certIndex, &cert); err != nil {
++			return err
++		}
++
+ 		if cert.HasCertificateID() {
+ 			if cert.ProjectName != "" {
+ 				return fmt.Errorf("certificate %d: 'certificate-id' cannot be used together with 'project-slug'", certIndex)
+@@ -2940,6 +2950,7 @@ func allConfiguredOutputsExist(certConfig *AgentCertificateConfig) bool {
+ 		certConfig.FileConfig.Certificate.Path,
+ 		certConfig.FileConfig.Chain.Path,
+ 		certConfig.FileConfig.PrivateKey.Path,
++		certConfig.FileConfig.PKCS12.Path,
+ 	} {
+ 		if path == "" {
+ 			continue
+@@ -3025,6 +3036,11 @@ func certificateFilesMatch(certConfig *AgentCertificateConfig, bundle *api.Certi
+ 			return false
+ 		}
+ 	}
++	if certConfig.FileConfig.PKCS12.Path != "" && bundle.PrivateKey != "" {
++		if _, err := os.Stat(certConfig.FileConfig.PKCS12.Path); err != nil {
++			return false
++		}
++	}
+ 	return true
+ }
+ 
+@@ -3178,6 +3194,14 @@ func (tm *AgentManager) writeCertificateFiles(certificate *AgentCertificateConfi
+ 		writtenFiles[chainPath] = contentHash(chain)
+ 	}
+ 
++	// A bundle that cannot be built must not fail the write: the agent would then issue
++	// another certificate. Resuming on the next start rebuilds it from Infisical.
++	if certificate.FileConfig.PKCS12.Path != "" {
++		if err := writePKCS12(certificate, response.Certificate.Certificate, response.Certificate.CertificateChain, response.Certificate.PrivateKey, writtenFiles); err != nil {
++			log.Error().Str("path", certificate.FileConfig.PKCS12.Path).Msgf("failed to write the PKCS#12 bundle: %v", err)
++		}
++	}
++
+ 	if certificate.resumesOnRestart() {
+ 		if err := writeCertificateStateFile(certificate, response.Certificate.CertificateID, response.Certificate.SerialNumber, writtenFiles); err != nil {
+ 			log.Warn().Str("path", certificateStateFilePath(certificate)).Msgf("failed to save certificate state; the agent will issue a new certificate on its next start: %v", err)
+diff --git a/packages/cmd/agent_cert_pkcs12.go b/packages/cmd/agent_cert_pkcs12.go
+new file mode 100644
+index 0000000..b40e54d
+--- /dev/null
++++ b/packages/cmd/agent_cert_pkcs12.go
+@@ -0,0 +1,187 @@
++package cmd
++
++import (
++	"crypto/x509"
++	"encoding/pem"
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++
++	"github.com/Infisical/infisical-merge/packages/api"
++	"github.com/go-resty/resty/v2"
++	"software.sslmate.com/src/go-pkcs12"
++)
++
++func validatePKCS12Output(certIndex int, cert *AgentCertificateConfig) error {
++	output := cert.FileConfig.PKCS12
++	if output.Path == "" {
++		return nil
++	}
++	if err := validateSecretSource(certIndex, "file-output.pkcs12.password", output.PasswordFile, output.PasswordEnv); err != nil {
++		return err
++	}
++	if cert.CSR != "" || cert.CSRPath != "" {
++		return fmt.Errorf("certificate %d: 'file-output.pkcs12' needs the private key, which stays with the requester when 'csr' or 'csr-path' is used", certIndex)
++	}
++	return nil
++}
++
++// encodePKCS12 bundles the key, the leaf and the chain exactly as the PEM outputs carry it,
++// so every output describes the same certificate.
++func encodePKCS12(certConfig *AgentCertificateConfig, certificate, chain, privateKey string) ([]byte, error) {
++	if privateKey == "" {
++		return nil, errors.New("Infisical returned no private key for this certificate (expected for ACME or CSR issuance)")
++	}
++
++	leaf, ok := parseLeafCertificate([]byte(certificate))
++	if !ok {
++		return nil, errors.New("the certificate is not a PEM-encoded X.509 certificate")
++	}
++
++	key, err := parsePrivateKeyPEM(privateKey)
++	if err != nil {
++		return nil, err
++	}
++
++	var caCerts []*x509.Certificate
++	for _, der := range pemCertificateBlocks([]byte(chainToWrite(certConfig, chain))) {
++		parsed, err := x509.ParseCertificate(der)
++		if err != nil {
++			return nil, fmt.Errorf("failed to parse the certificate chain: %v", err)
++		}
++		caCerts = append(caCerts, parsed)
++	}
++
++	password, err := readSecret(certConfig.FileConfig.PKCS12.PasswordFile, certConfig.FileConfig.PKCS12.PasswordEnv)
++	if err != nil {
++		return nil, fmt.Errorf("failed to read the PKCS#12 password: %v", err)
++	}
++	return pkcs12.Modern2023.Encode(key, leaf, caCerts, password)
++}
++
++// readSecret takes a secret from a file, else from an environment variable. A file suits a
++// runtime that logs container environment variables, as RouterOS does.
++func readSecret(file, env string) (string, error) {
++	if file == "" {
++		return os.Getenv(env), nil
++	}
++	content, err := os.ReadFile(file)
++	if err != nil {
++		return "", err
++	}
++	return strings.TrimSpace(string(content)), nil
++}
++
++func validateSecretSource(certIndex int, key, file, env string) error {
++	switch {
++	case file != "" && env != "":
++		return fmt.Errorf("certificate %d: set only one of '%s-file' and '%s-env'", certIndex, key, key)
++	case file == "" && env == "":
++		return fmt.Errorf("certificate %d: '%s-file' or '%s-env' is required", certIndex, key, key)
++	}
++	value, err := readSecret(file, env)
++	switch {
++	case err != nil:
++		return fmt.Errorf("certificate %d: '%s-file': %v", certIndex, key, err)
++	case value == "" && file != "":
++		return fmt.Errorf("certificate %d: %s named by '%s-file' is empty", certIndex, file, key)
++	case value == "":
++		return fmt.Errorf("certificate %d: environment variable %s named by '%s-env' is not set", certIndex, env, key)
++	}
++	return nil
++}
++
++func parsePrivateKeyPEM(privateKey string) (any, error) {
++	block, _ := pem.Decode([]byte(privateKey))
++	if block == nil {
++		return nil, errors.New("the private key is not PEM-encoded")
++	}
++	if key, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
++		return key, nil
++	}
++	if key, err := x509.ParseECPrivateKey(block.Bytes); err == nil {
++		return key, nil
++	}
++	if key, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
++		return key, nil
++	}
++	return nil, fmt.Errorf("unsupported private key in PEM block %q", block.Type)
++}
++
++func writePKCS12(certConfig *AgentCertificateConfig, certificate, chain, privateKey string, writtenFiles map[string]string) error {
++	output := certConfig.FileConfig.PKCS12
++	pfx, err := encodePKCS12(certConfig, certificate, chain, privateKey)
++	if err != nil {
++		return err
++	}
++
++	perm := os.FileMode(0600)
++	if output.Permission != "" {
++		if parsed, err := strconv.ParseInt(output.Permission, 8, 32); err == nil {
++			perm = os.FileMode(parsed)
++		}
++	}
++
++	if err := writeFileAtomic(output.Path, pfx, perm); err != nil {
++		return err
++	}
++	writtenFiles[output.Path] = contentHash(string(pfx))
++	return nil
++}
++
++// A PKCS#12 consumer usually reloads its path on a timer, so the bundle is renamed into
++// place rather than rewritten where it may be read half-written.
++func writeFileAtomic(filePath string, data []byte, perm os.FileMode) error {
++	dir := filepath.Dir(filePath)
++	if err := os.MkdirAll(dir, 0755); err != nil {
++		return err
++	}
++
++	tmp, err := os.CreateTemp(dir, "."+filepath.Base(filePath)+".tmp-*")
++	if err != nil {
++		return err
++	}
++	defer os.Remove(tmp.Name())
++
++	if _, err := tmp.Write(data); err != nil {
++		tmp.Close()
++		return err
++	}
++	if err := tmp.Close(); err != nil {
++		return err
++	}
++	if err := os.Chmod(tmp.Name(), perm); err != nil {
++		return err
++	}
++	return os.Rename(tmp.Name(), filePath)
++}
++
++// restorePKCS12 rebuilds a missing or changed bundle from the certificate Infisical holds.
++// The bundle is derived from the certificate and its key, so losing it is no reason to
++// issue a new certificate.
++func restorePKCS12(httpClient *resty.Client, certConfig *AgentCertificateConfig, record *certificateStateRecord) error {
++	bundle, err := api.CallGetCertificateBundle(httpClient, record.CertificateID)
++	if err != nil {
++		return err
++	}
++	if err := writePKCS12(certConfig, bundle.Certificate, bundle.CertificateChain, bundle.PrivateKey, record.Files); err != nil {
++		return err
++	}
++	return writeCertificateStateFile(certConfig, record.CertificateID, record.SerialNumber, record.Files)
++}
++
++func withoutFile(files map[string]string, filePath string) map[string]string {
++	if filePath == "" {
++		return files
++	}
++	kept := make(map[string]string, len(files))
++	for path, hash := range files {
++		if path != filePath {
++			kept[path] = hash
++		}
++	}
++	return kept
++}
+diff --git a/packages/cmd/agent_cert_pkcs12_test.go b/packages/cmd/agent_cert_pkcs12_test.go
+new file mode 100644
+index 0000000..7904c1f
+--- /dev/null
++++ b/packages/cmd/agent_cert_pkcs12_test.go
+@@ -0,0 +1,304 @@
++package cmd
++
++import (
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/json"
++	"encoding/pem"
++	"math/big"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/Infisical/infisical-merge/packages/api"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"software.sslmate.com/src/go-pkcs12"
++)
++
++const (
++	pkcs12TestPasswordEnv = "TEST_PKCS12_PASSWORD"
++	pkcs12TestPassword    = "correct-horse-battery-staple"
++	pkcs12TestSerial      = 0x1234
++)
++
++type pkcs12TestChain struct {
++	leafPEM, chainPEM, keyPEM string
++	key                       *ecdsa.PrivateKey
++	intermediate, root        *x509.Certificate
++}
++
++func newPKCS12TestChain(t *testing.T, notAfter time.Time) pkcs12TestChain {
++	t.Helper()
++	issue := func(serial int64, cn string, isCA bool, parent *x509.Certificate, parentKey *ecdsa.PrivateKey) (*x509.Certificate, *ecdsa.PrivateKey) {
++		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++		require.NoError(t, err)
++		tmpl := &x509.Certificate{
++			SerialNumber:          big.NewInt(serial),
++			Subject:               pkix.Name{CommonName: cn},
++			NotBefore:             time.Now().Add(-time.Hour),
++			NotAfter:              notAfter,
++			IsCA:                  isCA,
++			BasicConstraintsValid: true,
++		}
++		if isCA {
++			tmpl.KeyUsage = x509.KeyUsageCertSign
++		}
++		if parent == nil {
++			parent, parentKey = tmpl, key
++		}
++		der, err := x509.CreateCertificate(rand.Reader, tmpl, parent, &key.PublicKey, parentKey)
++		require.NoError(t, err)
++		parsed, err := x509.ParseCertificate(der)
++		require.NoError(t, err)
++		return parsed, key
++	}
++	encode := func(certs ...*x509.Certificate) string {
++		var out []byte
++		for _, c := range certs {
++			out = append(out, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})...)
++		}
++		return string(out)
++	}
++
++	root, rootKey := issue(1, "Test Root", true, nil, nil)
++	intermediate, intermediateKey := issue(2, "Test Intermediate", true, root, rootKey)
++	leaf, leafKey := issue(pkcs12TestSerial, "example.com", false, intermediate, intermediateKey)
++
++	keyDER, err := x509.MarshalPKCS8PrivateKey(leafKey)
++	require.NoError(t, err)
++
++	return pkcs12TestChain{
++		leafPEM:      encode(leaf),
++		chainPEM:     encode(intermediate, root),
++		keyPEM:       string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})),
++		key:          leafKey,
++		intermediate: intermediate,
++		root:         root,
++	}
++}
++
++func newPKCS12TestConfig(t *testing.T) *AgentCertificateConfig {
++	t.Helper()
++	t.Setenv(pkcs12TestPasswordEnv, pkcs12TestPassword)
++	cfg := newResumeTestConfig(t.TempDir())
++	cfg.FileConfig.PKCS12.Path = filepath.Join(t.TempDir(), "published", "example.p12")
++	cfg.FileConfig.PKCS12.PasswordEnv = pkcs12TestPasswordEnv
++	return cfg
++}
++
++func deliverPKCS12TestCertificate(t *testing.T, cfg *AgentCertificateConfig, chain pkcs12TestChain) {
++	t.Helper()
++	tm := &AgentManager{}
++	require.NoError(t, tm.WriteCertificateFiles(cfg, &api.CertificateResponse{
++		Certificate: &api.CertificateData{
++			Certificate:      chain.leafPEM,
++			CertificateChain: chain.chainPEM,
++			PrivateKey:       chain.keyPEM,
++			SerialNumber:     big.NewInt(pkcs12TestSerial).Text(16),
++			CertificateID:    resumeTestCertificateID,
++		},
++	}))
++}
++
++func requirePKCS12Bundle(t *testing.T, path string, chain pkcs12TestChain) {
++	t.Helper()
++	pfx, err := os.ReadFile(path)
++	require.NoError(t, err)
++
++	key, leaf, caCerts, err := pkcs12.DecodeChain(pfx, pkcs12TestPassword)
++	require.NoError(t, err)
++	assert.True(t, chain.key.Equal(key))
++	assert.Equal(t, big.NewInt(pkcs12TestSerial), leaf.SerialNumber)
++	require.Len(t, caCerts, 1, "the self-signed root is omitted from the chain by default")
++	assert.True(t, caCerts[0].Equal(chain.intermediate))
++
++	info, err := os.Stat(path)
++	require.NoError(t, err)
++	assert.Equal(t, os.FileMode(0600), info.Mode().Perm())
++
++	leftovers, err := filepath.Glob(filepath.Join(filepath.Dir(path), ".*.tmp-*"))
++	require.NoError(t, err)
++	assert.Empty(t, leftovers)
++}
++
++func startPKCS12ResumeTestServer(t *testing.T, chain pkcs12TestChain, notAfter time.Time) *resumeTestServer {
++	t.Helper()
++	server := &resumeTestServer{status: "active", serial: big.NewInt(pkcs12TestSerial).Text(16), notAfter: notAfter}
++	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		server.mu.Lock()
++		defer server.mu.Unlock()
++		w.Header().Set("Content-Type", "application/json")
++		switch {
++		case r.Method == http.MethodGet && r.URL.Path == "/v1/cert-manager/certificates/"+resumeTestCertificateID+"/bundle":
++			_ = json.NewEncoder(w).Encode(api.CertificateBundleResponse{
++				Certificate:      chain.leafPEM,
++				CertificateChain: chain.chainPEM,
++				PrivateKey:       chain.keyPEM,
++				SerialNumber:     server.serial,
++			})
++		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/cert-manager/certificates/"):
++			var resp api.RetrieveCertificateResponse
++			resp.Certificate.ID = resumeTestCertificateID
++			resp.Certificate.Status = server.status
++			resp.Certificate.SerialNumber = server.serial
++			resp.Certificate.CommonName = "example.com"
++			resp.Certificate.NotBefore = notAfter.Add(-90 * 24 * time.Hour)
++			resp.Certificate.NotAfter = notAfter
++			_ = json.NewEncoder(w).Encode(resp)
++		case r.Method == http.MethodPost:
++			server.issueCalls++
++			http.Error(w, "unexpected issuance or renewal", http.StatusInternalServerError)
++		default:
++			http.NotFound(w, r)
++		}
++	}))
++	t.Cleanup(httpServer.Close)
++	withMockInfisicalURL(t, httpServer.URL)
++	return server
++}
++
++func TestWriteCertificateFiles_WritesPKCS12Bundle(t *testing.T) {
++	cfg := newPKCS12TestConfig(t)
++	chain := newPKCS12TestChain(t, time.Now().Add(90*24*time.Hour))
++	deliverPKCS12TestCertificate(t, cfg, chain)
++
++	requirePKCS12Bundle(t, cfg.FileConfig.PKCS12.Path, chain)
++
++	record, err := readCertificateStateFile(cfg)
++	require.NoError(t, err)
++	assert.Contains(t, record.Files, cfg.FileConfig.PKCS12.Path)
++	assert.True(t, filesUnchanged(record.Files))
++}
++
++func TestWriteCertificateFiles_PKCS12WithoutPrivateKeyKeepsOtherOutputs(t *testing.T) {
++	cfg := newPKCS12TestConfig(t)
++	cfg.FileConfig.PrivateKey.Path = ""
++	chain := newPKCS12TestChain(t, time.Now().Add(90*24*time.Hour))
++
++	tm := &AgentManager{}
++	require.NoError(t, tm.WriteCertificateFiles(cfg, &api.CertificateResponse{
++		Certificate: &api.CertificateData{
++			Certificate:      chain.leafPEM,
++			CertificateChain: chain.chainPEM,
++			SerialNumber:     big.NewInt(pkcs12TestSerial).Text(16),
++			CertificateID:    resumeTestCertificateID,
++		},
++	}))
++
++	_, err := os.Stat(cfg.FileConfig.Certificate.Path)
++	assert.NoError(t, err)
++	_, err = os.Stat(cfg.FileConfig.PKCS12.Path)
++	assert.True(t, os.IsNotExist(err))
++}
++
++func TestWriteCertificateFiles_WritesPKCS12BundleWithPasswordFile(t *testing.T) {
++	cfg := newPKCS12TestConfig(t)
++	cfg.FileConfig.PKCS12.PasswordEnv = ""
++	cfg.FileConfig.PKCS12.PasswordFile = filepath.Join(t.TempDir(), "pkcs12-password")
++	require.NoError(t, os.WriteFile(cfg.FileConfig.PKCS12.PasswordFile, []byte(pkcs12TestPassword+"\n"), 0400))
++	chain := newPKCS12TestChain(t, time.Now().Add(90*24*time.Hour))
++	deliverPKCS12TestCertificate(t, cfg, chain)
++
++	requirePKCS12Bundle(t, cfg.FileConfig.PKCS12.Path, chain)
++}
++
++func TestValidatePKCS12Output(t *testing.T) {
++	t.Setenv(pkcs12TestPasswordEnv, pkcs12TestPassword)
++	t.Setenv("TEST_PKCS12_EMPTY", "")
++	dir := t.TempDir()
++	passwordFile := filepath.Join(dir, "password")
++	require.NoError(t, os.WriteFile(passwordFile, []byte(pkcs12TestPassword), 0400))
++	emptyFile := filepath.Join(dir, "empty")
++	require.NoError(t, os.WriteFile(emptyFile, nil, 0400))
++
++	for _, tc := range []struct {
++		name         string
++		path         string
++		passwordEnv  string
++		passwordFile string
++		csr          string
++		wantErr      string
++	}{
++		{name: "not configured"},
++		{name: "password from env", path: "/out/example.p12", passwordEnv: pkcs12TestPasswordEnv},
++		{name: "password from file", path: "/out/example.p12", passwordFile: passwordFile},
++		{name: "no password source", path: "/out/example.p12", wantErr: "'file-output.pkcs12.password-file' or 'file-output.pkcs12.password-env' is required"},
++		{name: "both password sources", path: "/out/example.p12", passwordEnv: pkcs12TestPasswordEnv, passwordFile: passwordFile, wantErr: "set only one"},
++		{name: "password variable unset", path: "/out/example.p12", passwordEnv: "TEST_PKCS12_UNSET", wantErr: "TEST_PKCS12_UNSET"},
++		{name: "password variable empty", path: "/out/example.p12", passwordEnv: "TEST_PKCS12_EMPTY", wantErr: "TEST_PKCS12_EMPTY"},
++		{name: "password file missing", path: "/out/example.p12", passwordFile: filepath.Join(dir, "missing"), wantErr: "'file-output.pkcs12.password-file'"},
++		{name: "password file empty", path: "/out/example.p12", passwordFile: emptyFile, wantErr: "is empty"},
++		{name: "csr issuance", path: "/out/example.p12", passwordEnv: pkcs12TestPasswordEnv, csr: "csr", wantErr: "needs the private key"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var cert AgentCertificateConfig
++			cert.CSR = tc.csr
++			cert.FileConfig.PKCS12.Path = tc.path
++			cert.FileConfig.PKCS12.PasswordEnv = tc.passwordEnv
++			cert.FileConfig.PKCS12.PasswordFile = tc.passwordFile
++
++			err := validatePKCS12Output(1, &cert)
++			if tc.wantErr == "" {
++				assert.NoError(t, err)
++				return
++			}
++			require.Error(t, err)
++			assert.Contains(t, err.Error(), tc.wantErr)
++		})
++	}
++}
++
++func TestResumeCertificateFromDisk_RebuildsMissingPKCS12WithoutIssuing(t *testing.T) {
++	cfg := newPKCS12TestConfig(t)
++	notAfter := time.Now().Add(80 * 24 * time.Hour).Truncate(time.Second)
++	chain := newPKCS12TestChain(t, notAfter)
++	deliverPKCS12TestCertificate(t, cfg, chain)
++	require.NoError(t, os.Remove(cfg.FileConfig.PKCS12.Path))
++
++	server := startPKCS12ResumeTestServer(t, chain, notAfter)
++
++	tm := newResumeTestManager(cfg)
++	assert.True(t, tm.resumeCertificateFromDisk(1, cfg))
++	assert.Zero(t, server.issueCalls)
++
++	requirePKCS12Bundle(t, cfg.FileConfig.PKCS12.Path, chain)
++	record, err := readCertificateStateFile(cfg)
++	require.NoError(t, err)
++	assert.True(t, filesUnchanged(record.Files))
++}
++
++func TestResumeCertificateFromDisk_AddingPKCS12OutputKeepsCertificate(t *testing.T) {
++	cfg := newPKCS12TestConfig(t)
++	pkcs12Path := cfg.FileConfig.PKCS12.Path
++	cfg.FileConfig.PKCS12.Path = ""
++	notAfter := time.Now().Add(80 * 24 * time.Hour).Truncate(time.Second)
++	chain := newPKCS12TestChain(t, notAfter)
++	deliverPKCS12TestCertificate(t, cfg, chain)
++
++	cfg.FileConfig.PKCS12.Path = pkcs12Path
++	server := startPKCS12ResumeTestServer(t, chain, notAfter)
++
++	tm := newResumeTestManager(cfg)
++	assert.True(t, tm.resumeCertificateFromDisk(1, cfg))
++	assert.Zero(t, server.issueCalls)
++
++	requirePKCS12Bundle(t, pkcs12Path, chain)
++}
++
++func TestResumeCertificateFromDisk_IssuesWhenCertificateBesidePKCS12IsMissing(t *testing.T) {
++	cfg := newPKCS12TestConfig(t)
++	chain := newPKCS12TestChain(t, time.Now().Add(80*24*time.Hour))
++	deliverPKCS12TestCertificate(t, cfg, chain)
++	require.NoError(t, os.Remove(cfg.FileConfig.Certificate.Path))
++
++	tm := newResumeTestManager(cfg)
++	assert.False(t, tm.resumeCertificateFromDisk(1, cfg))
++}
+diff --git a/packages/cmd/agent_cert_resume.go b/packages/cmd/agent_cert_resume.go
+index 22aceb5..dca15bd 100644
+--- a/packages/cmd/agent_cert_resume.go
++++ b/packages/cmd/agent_cert_resume.go
+@@ -185,8 +185,9 @@ func (tm *AgentManager) resumeCertificateFromDisk(certificateId int, certConfig
+ 		return false
+ 	}
+ 
++	pkcs12Path := certConfig.FileConfig.PKCS12.Path
+ 	serialOnDisk, ok := serialOfCertificateOnDisk(certConfig)
+-	if !filesUnchanged(record.Files) || !ok || !serialEquals(serialOnDisk, record.SerialNumber) {
++	if !filesUnchanged(withoutFile(record.Files, pkcs12Path)) || !ok || !serialEquals(serialOnDisk, record.SerialNumber) {
+ 		log.Info().Str("Certificate", displayName).Msg("certificate files on disk are missing or were changed since the agent wrote them; issuing a new certificate")
+ 		return false
+ 	}
+@@ -220,6 +221,14 @@ func (tm *AgentManager) resumeCertificateFromDisk(certificateId int, certConfig
+ 		return false
+ 	}
+ 
++	if pkcs12Path != "" && !filesUnchanged(map[string]string{pkcs12Path: record.Files[pkcs12Path]}) {
++		if err := restorePKCS12(httpClient, certConfig, record); err != nil {
++			log.Error().Str("Certificate", displayName).Str("path", pkcs12Path).Msgf("unable to rebuild the PKCS#12 bundle; the next start tries again: %v", err)
++		} else {
++			log.Info().Str("Certificate", displayName).Str("path", pkcs12Path).Msg("rebuilt the PKCS#12 bundle from Infisical")
++		}
++	}
++
+ 	tm.mutex.Lock()
+ 	defer tm.mutex.Unlock()
+ 
