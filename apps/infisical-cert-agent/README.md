@@ -25,12 +25,13 @@ from Infisical and the certificate is kept. A lost PEM file still means a new ce
 
 `routeros`: after every issuance or renewal, on start and on each `status-check-interval`, the
 agent installs the certificate on a MikroTik router through its REST API — PEM in the request
-body, no files on the router.
+body, no files on the router. Needs RouterOS 7.26 or later: earlier `/certificate/import` takes
+only a file.
 
 | Key | Effect |
 |---|---|
 | `url` | REST endpoint of the router (`www-ssl`, or `www` limited to the container's address). |
-| `username`, `password-file` / `password-env` | RouterOS user with `read,write,sensitive,rest-api`; the password comes from the file or the variable. |
+| `username`, `password-file` / `password-env` | RouterOS user with `read,write,sensitive,api,rest-api` (REST logs in through the API); the password comes from the file or the variable. |
 | `server-name`, `insecure-skip-verify` | TLS name to verify, or no verification. |
 | `certificate-name` | Prefix of the entries the agent owns: `<certificate-name>-<serial>`. |
 | `services` | `/ip/service` entries pointed at the current certificate (`www-ssl`, `api-ssl`). |
