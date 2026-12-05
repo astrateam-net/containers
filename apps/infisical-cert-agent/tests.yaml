@@ -1,0 +1,35 @@
+---
+schemaVersion: "2.0.0"
+
+commandTests:
+  - name: "infisical cert-manager agent is available"
+    command: "/bin/infisical"
+    args: ["cert-manager", "agent", "--help"]
+    exitCode: 0
+
+  - name: "openssl is installed"
+    command: "openssl"
+    args: ["version"]
+    exitCode: 0
+
+  - name: "pem-to-pkcs12 builds a PKCS#12 bundle"
+    command: "sh"
+    args:
+      - "-c"
+      - >-
+        cd /tmp
+        && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1
+        -subj /CN=test -keyout key.pem -out cert.pem 2>/dev/null
+        && PKCS12_PASSWORD=secret pem-to-pkcs12 cert.pem key.pem out.p12
+        && openssl pkcs12 -in out.p12 -passin pass:secret -noout
+    exitCode: 0
+
+fileExistenceTests:
+  - name: "pem-to-pkcs12 present"
+    path: /usr/local/bin/pem-to-pkcs12
+    shouldExist: true
+    permissions: "-rwxr-xr-x"
+
+metadataTest:
+  entrypoint: ["/sbin/tini", "--", "/bin/infisical"]
+  cmd: ["cert-manager", "agent"]
