@@ -22,6 +22,7 @@ Images are built for `linux/amd64` and `linux/arm64`, versioned with semver tags
 | [inbox-zero](apps/inbox-zero/) | `ghcr.io/astrateam-net/inbox-zero` | `122474b7d3197822e951d56f43d1b5f14141c335` |
 | [inbox-zero-unsubscribe-router](apps/inbox-zero-unsubscribe-router/) | `ghcr.io/astrateam-net/inbox-zero-unsubscribe-router` | `122474b7d3197822e951d56f43d1b5f14141c335` |
 | [inbox-zero-unsubscribe-runner](apps/inbox-zero-unsubscribe-runner/) | `ghcr.io/astrateam-net/inbox-zero-unsubscribe-runner` | `122474b7d3197822e951d56f43d1b5f14141c335` |
+| [infisical-cert-agent](apps/infisical-cert-agent/) | `ghcr.io/astrateam-net/infisical-cert-agent` | `0.45.19` |
 | [k8s-sidecar](apps/k8s-sidecar/) | `ghcr.io/astrateam-net/k8s-sidecar` | `2.14.3` |
 | [middleware-manager](apps/middleware-manager/) | `ghcr.io/astrateam-net/middleware-manager` | `v4.5.0` |
 | [n8n-mcp](apps/n8n-mcp/) | `ghcr.io/astrateam-net/n8n-mcp` | `2.104.2` |
