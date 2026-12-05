@@ -1,20 +1,21 @@
 diff --git a/packages/cmd/agent.go b/packages/cmd/agent.go
-index 5159bb2..19a9121 100644
+index 5159bb2..5999696 100644
 --- a/packages/cmd/agent.go
 +++ b/packages/cmd/agent.go
-@@ -276,6 +276,11 @@ type AgentCertificateConfig struct {
+@@ -276,6 +276,12 @@ type AgentCertificateConfig struct {
  			Permission string `yaml:"permission,omitempty"`
  			OmitRoot   *bool  `yaml:"omit-root,omitempty"`
  		} `yaml:"chain,omitempty"`
 +		PKCS12 struct {
-+			Path        string `yaml:"path,omitempty"`
-+			Permission  string `yaml:"permission,omitempty"`
-+			PasswordEnv string `yaml:"password-env,omitempty"`
++			Path         string `yaml:"path,omitempty"`
++			Permission   string `yaml:"permission,omitempty"`
++			PasswordEnv  string `yaml:"password-env,omitempty"`
++			PasswordFile string `yaml:"password-file,omitempty"`
 +		} `yaml:"pkcs12,omitempty"`
  	} `yaml:"file-output,omitempty"`
  }
  
-@@ -2197,6 +2202,10 @@ func validateCertificateSourceConfig(version string, certificates *[]AgentCertif
+@@ -2197,6 +2203,10 @@ func validateCertificateSourceConfig(version string, certificates *[]AgentCertif
  			log.Warn().Msgf("certificate %d: 'file-output.chain' is ignored when 'combine-certificate-chain' is true because the chain is written to 'certificate.path'. The agent will not update or remove %s", certIndex, cert.FileConfig.Chain.Path)
  		}
  
@@ -25,7 +26,7 @@ index 5159bb2..19a9121 100644
  		if cert.HasCertificateID() {
  			if cert.ProjectName != "" {
  				return fmt.Errorf("certificate %d: 'certificate-id' cannot be used together with 'project-slug'", certIndex)
-@@ -2940,6 +2949,7 @@ func allConfiguredOutputsExist(certConfig *AgentCertificateConfig) bool {
+@@ -2940,6 +2950,7 @@ func allConfiguredOutputsExist(certConfig *AgentCertificateConfig) bool {
  		certConfig.FileConfig.Certificate.Path,
  		certConfig.FileConfig.Chain.Path,
  		certConfig.FileConfig.PrivateKey.Path,
@@ -33,7 +34,7 @@ index 5159bb2..19a9121 100644
  	} {
  		if path == "" {
  			continue
-@@ -3025,6 +3035,11 @@ func certificateFilesMatch(certConfig *AgentCertificateConfig, bundle *api.Certi
+@@ -3025,6 +3036,11 @@ func certificateFilesMatch(certConfig *AgentCertificateConfig, bundle *api.Certi
  			return false
  		}
  	}
@@ -45,7 +46,7 @@ index 5159bb2..19a9121 100644
  	return true
  }
  
-@@ -3178,6 +3193,14 @@ func (tm *AgentManager) writeCertificateFiles(certificate *AgentCertificateConfi
+@@ -3178,6 +3194,14 @@ func (tm *AgentManager) writeCertificateFiles(certificate *AgentCertificateConfi
  		writtenFiles[chainPath] = contentHash(chain)
  	}
  
@@ -62,10 +63,10 @@ index 5159bb2..19a9121 100644
  			log.Warn().Str("path", certificateStateFilePath(certificate)).Msgf("failed to save certificate state; the agent will issue a new certificate on its next start: %v", err)
 diff --git a/packages/cmd/agent_cert_pkcs12.go b/packages/cmd/agent_cert_pkcs12.go
 new file mode 100644
-index 0000000..958b2e0
+index 0000000..b40e54d
 --- /dev/null
 +++ b/packages/cmd/agent_cert_pkcs12.go
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,187 @@
 +package cmd
 +
 +import (
@@ -76,6 +77,7 @@ index 0000000..958b2e0
 +	"os"
 +	"path/filepath"
 +	"strconv"
++	"strings"
 +
 +	"github.com/Infisical/infisical-merge/packages/api"
 +	"github.com/go-resty/resty/v2"
@@ -87,11 +89,8 @@ index 0000000..958b2e0
 +	if output.Path == "" {
 +		return nil
 +	}
-+	if output.PasswordEnv == "" {
-+		return fmt.Errorf("certificate %d: 'file-output.pkcs12.password-env' is required when 'file-output.pkcs12.path' is set", certIndex)
-+	}
-+	if os.Getenv(output.PasswordEnv) == "" {
-+		return fmt.Errorf("certificate %d: environment variable %s named by 'file-output.pkcs12.password-env' is not set", certIndex, output.PasswordEnv)
++	if err := validateSecretSource(certIndex, "file-output.pkcs12.password", output.PasswordFile, output.PasswordEnv); err != nil {
++		return err
 +	}
 +	if cert.CSR != "" || cert.CSRPath != "" {
 +		return fmt.Errorf("certificate %d: 'file-output.pkcs12' needs the private key, which stays with the requester when 'csr' or 'csr-path' is used", certIndex)
@@ -125,7 +124,43 @@ index 0000000..958b2e0
 +		caCerts = append(caCerts, parsed)
 +	}
 +
-+	return pkcs12.Modern2023.Encode(key, leaf, caCerts, os.Getenv(certConfig.FileConfig.PKCS12.PasswordEnv))
++	password, err := readSecret(certConfig.FileConfig.PKCS12.PasswordFile, certConfig.FileConfig.PKCS12.PasswordEnv)
++	if err != nil {
++		return nil, fmt.Errorf("failed to read the PKCS#12 password: %v", err)
++	}
++	return pkcs12.Modern2023.Encode(key, leaf, caCerts, password)
++}
++
++// readSecret takes a secret from a file, else from an environment variable. A file suits a
++// runtime that logs container environment variables, as RouterOS does.
++func readSecret(file, env string) (string, error) {
++	if file == "" {
++		return os.Getenv(env), nil
++	}
++	content, err := os.ReadFile(file)
++	if err != nil {
++		return "", err
++	}
++	return strings.TrimSpace(string(content)), nil
++}
++
++func validateSecretSource(certIndex int, key, file, env string) error {
++	switch {
++	case file != "" && env != "":
++		return fmt.Errorf("certificate %d: set only one of '%s-file' and '%s-env'", certIndex, key, key)
++	case file == "" && env == "":
++		return fmt.Errorf("certificate %d: '%s-file' or '%s-env' is required", certIndex, key, key)
++	}
++	value, err := readSecret(file, env)
++	switch {
++	case err != nil:
++		return fmt.Errorf("certificate %d: '%s-file': %v", certIndex, key, err)
++	case value == "" && file != "":
++		return fmt.Errorf("certificate %d: %s named by '%s-file' is empty", certIndex, file, key)
++	case value == "":
++		return fmt.Errorf("certificate %d: environment variable %s named by '%s-env' is not set", certIndex, env, key)
++	}
++	return nil
 +}
 +
 +func parsePrivateKeyPEM(privateKey string) (any, error) {
@@ -221,10 +256,10 @@ index 0000000..958b2e0
 +}
 diff --git a/packages/cmd/agent_cert_pkcs12_test.go b/packages/cmd/agent_cert_pkcs12_test.go
 new file mode 100644
-index 0000000..6dbcd7d
+index 0000000..7904c1f
 --- /dev/null
 +++ b/packages/cmd/agent_cert_pkcs12_test.go
-@@ -0,0 +1,282 @@
+@@ -0,0 +1,304 @@
 +package cmd
 +
 +import (
@@ -426,22 +461,43 @@ index 0000000..6dbcd7d
 +	assert.True(t, os.IsNotExist(err))
 +}
 +
++func TestWriteCertificateFiles_WritesPKCS12BundleWithPasswordFile(t *testing.T) {
++	cfg := newPKCS12TestConfig(t)
++	cfg.FileConfig.PKCS12.PasswordEnv = ""
++	cfg.FileConfig.PKCS12.PasswordFile = filepath.Join(t.TempDir(), "pkcs12-password")
++	require.NoError(t, os.WriteFile(cfg.FileConfig.PKCS12.PasswordFile, []byte(pkcs12TestPassword+"\n"), 0400))
++	chain := newPKCS12TestChain(t, time.Now().Add(90*24*time.Hour))
++	deliverPKCS12TestCertificate(t, cfg, chain)
++
++	requirePKCS12Bundle(t, cfg.FileConfig.PKCS12.Path, chain)
++}
++
 +func TestValidatePKCS12Output(t *testing.T) {
 +	t.Setenv(pkcs12TestPasswordEnv, pkcs12TestPassword)
 +	t.Setenv("TEST_PKCS12_EMPTY", "")
++	dir := t.TempDir()
++	passwordFile := filepath.Join(dir, "password")
++	require.NoError(t, os.WriteFile(passwordFile, []byte(pkcs12TestPassword), 0400))
++	emptyFile := filepath.Join(dir, "empty")
++	require.NoError(t, os.WriteFile(emptyFile, nil, 0400))
 +
 +	for _, tc := range []struct {
-+		name        string
-+		path        string
-+		passwordEnv string
-+		csr         string
-+		wantErr     string
++		name         string
++		path         string
++		passwordEnv  string
++		passwordFile string
++		csr          string
++		wantErr      string
 +	}{
 +		{name: "not configured"},
-+		{name: "valid", path: "/out/example.p12", passwordEnv: pkcs12TestPasswordEnv},
-+		{name: "missing password-env", path: "/out/example.p12", wantErr: "'file-output.pkcs12.password-env' is required"},
++		{name: "password from env", path: "/out/example.p12", passwordEnv: pkcs12TestPasswordEnv},
++		{name: "password from file", path: "/out/example.p12", passwordFile: passwordFile},
++		{name: "no password source", path: "/out/example.p12", wantErr: "'file-output.pkcs12.password-file' or 'file-output.pkcs12.password-env' is required"},
++		{name: "both password sources", path: "/out/example.p12", passwordEnv: pkcs12TestPasswordEnv, passwordFile: passwordFile, wantErr: "set only one"},
 +		{name: "password variable unset", path: "/out/example.p12", passwordEnv: "TEST_PKCS12_UNSET", wantErr: "TEST_PKCS12_UNSET"},
 +		{name: "password variable empty", path: "/out/example.p12", passwordEnv: "TEST_PKCS12_EMPTY", wantErr: "TEST_PKCS12_EMPTY"},
++		{name: "password file missing", path: "/out/example.p12", passwordFile: filepath.Join(dir, "missing"), wantErr: "'file-output.pkcs12.password-file'"},
++		{name: "password file empty", path: "/out/example.p12", passwordFile: emptyFile, wantErr: "is empty"},
 +		{name: "csr issuance", path: "/out/example.p12", passwordEnv: pkcs12TestPasswordEnv, csr: "csr", wantErr: "needs the private key"},
 +	} {
 +		t.Run(tc.name, func(t *testing.T) {
@@ -449,6 +505,7 @@ index 0000000..6dbcd7d
 +			cert.CSR = tc.csr
 +			cert.FileConfig.PKCS12.Path = tc.path
 +			cert.FileConfig.PKCS12.PasswordEnv = tc.passwordEnv
++			cert.FileConfig.PKCS12.PasswordFile = tc.passwordFile
 +
 +			err := validatePKCS12Output(1, &cert)
 +			if tc.wantErr == "" {

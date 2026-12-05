@@ -15,7 +15,7 @@
 | Key | Effect |
 |---|---|
 | `path` | Where the bundle is written, atomically. |
-| `password-env` | Environment variable holding the bundle password. Required; the agent refuses to start if it is unset. |
+| `password-file` / `password-env` | File, or environment variable, holding the bundle password. Exactly one; the agent refuses to start if it is empty. |
 | `permission` | File mode, default `0600`. |
 
 The bundle is derived output: if it is missing or changed when the agent starts, it is rebuilt
@@ -30,7 +30,7 @@ body, no files on the router.
 | Key | Effect |
 |---|---|
 | `url` | REST endpoint of the router (`www-ssl`, or `www` limited to the container's address). |
-| `username`, `password-env` | RouterOS user with `read,write,rest-api`; the password comes from the named variable. |
+| `username`, `password-file` / `password-env` | RouterOS user with `read,write,sensitive,rest-api`; the password comes from the file or the variable. |
 | `server-name`, `insecure-skip-verify` | TLS name to verify, or no verification. |
 | `certificate-name` | Prefix of the entries the agent owns: `<certificate-name>-<serial>`. |
 | `services` | `/ip/service` entries pointed at the current certificate (`www-ssl`, `api-ssl`). |
@@ -58,8 +58,11 @@ file-output:
   combine-certificate-chain: true
   pkcs12:
     path: /certs/example.p12
-    password-env: PKCS12_PASSWORD
+    password-file: /run/secrets/pkcs12-password
 ```
+
+On RouterOS use `*-file` and mount the secrets read-only: RouterOS writes the value of every
+container environment variable it adds or changes to the system log.
 
 A Renovate bump of `VERSION` fails the build if the patch no longer applies or its tests fail.
 

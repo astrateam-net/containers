@@ -1,16 +1,16 @@
 diff --git a/packages/cmd/agent.go b/packages/cmd/agent.go
-index 19a9121..2aa38da 100644
+index 5999696..632786b 100644
 --- a/packages/cmd/agent.go
 +++ b/packages/cmd/agent.go
-@@ -282,6 +282,7 @@ type AgentCertificateConfig struct {
- 			PasswordEnv string `yaml:"password-env,omitempty"`
+@@ -283,6 +283,7 @@ type AgentCertificateConfig struct {
+ 			PasswordFile string `yaml:"password-file,omitempty"`
  		} `yaml:"pkcs12,omitempty"`
  	} `yaml:"file-output,omitempty"`
 +	RouterOS *RouterOSDeployConfig `yaml:"routeros,omitempty"`
  }
  
  func (c *AgentCertificateConfig) HasCertificateID() bool {
-@@ -2205,6 +2206,9 @@ func validateCertificateSourceConfig(version string, certificates *[]AgentCertif
+@@ -2206,6 +2207,9 @@ func validateCertificateSourceConfig(version string, certificates *[]AgentCertif
  		if err := validatePKCS12Output(certIndex, &cert); err != nil {
  			return err
  		}
@@ -20,7 +20,7 @@ index 19a9121..2aa38da 100644
  
  		if cert.HasCertificateID() {
  			if cert.ProjectName != "" {
-@@ -3207,6 +3211,8 @@ func (tm *AgentManager) writeCertificateFiles(certificate *AgentCertificateConfi
+@@ -3208,6 +3212,8 @@ func (tm *AgentManager) writeCertificateFiles(certificate *AgentCertificateConfi
  		}
  	}
  
@@ -29,7 +29,7 @@ index 19a9121..2aa38da 100644
  	return nil
  }
  
-@@ -3435,6 +3441,9 @@ func (tm *AgentManager) CheckCertificateRenewals() {
+@@ -3436,6 +3442,9 @@ func (tm *AgentManager) CheckCertificateRenewals() {
  		}
  		if !tm.ShouldRenewCertificate(cert.ID) {
  			state.NextRenewalCheck = nextCertificateCheck(&cert.Certificate, state.ExpiresAt, time.Now())
@@ -54,10 +54,10 @@ index dca15bd..d105073 100644
  
 diff --git a/packages/cmd/agent_cert_routeros.go b/packages/cmd/agent_cert_routeros.go
 new file mode 100644
-index 0000000..a0d3876
+index 0000000..e46f9f1
 --- /dev/null
 +++ b/packages/cmd/agent_cert_routeros.go
-@@ -0,0 +1,362 @@
+@@ -0,0 +1,368 @@
 +package cmd
 +
 +import (
@@ -88,7 +88,8 @@ index 0000000..a0d3876
 +type RouterOSDeployConfig struct {
 +	URL                string   `yaml:"url"`
 +	Username           string   `yaml:"username"`
-+	PasswordEnv        string   `yaml:"password-env"`
++	PasswordEnv        string   `yaml:"password-env,omitempty"`
++	PasswordFile       string   `yaml:"password-file,omitempty"`
 +	ServerName         string   `yaml:"server-name,omitempty"`
 +	InsecureSkipVerify bool     `yaml:"insecure-skip-verify,omitempty"`
 +	CertificateName    string   `yaml:"certificate-name"`
@@ -109,11 +110,8 @@ index 0000000..a0d3876
 +	if target.Username == "" {
 +		return fmt.Errorf("certificate %d: 'routeros.username' is required", certIndex)
 +	}
-+	if target.PasswordEnv == "" {
-+		return fmt.Errorf("certificate %d: 'routeros.password-env' is required", certIndex)
-+	}
-+	if os.Getenv(target.PasswordEnv) == "" {
-+		return fmt.Errorf("certificate %d: environment variable %s named by 'routeros.password-env' is not set", certIndex, target.PasswordEnv)
++	if err := validateSecretSource(certIndex, "routeros.password", target.PasswordFile, target.PasswordEnv); err != nil {
++		return err
 +	}
 +	if !routerOSCertificateNamePattern.MatchString(target.CertificateName) {
 +		return fmt.Errorf("certificate %d: 'routeros.certificate-name' must be letters, digits, '.', '_' or '-'", certIndex)
@@ -189,7 +187,11 @@ index 0000000..a0d3876
 +	http     *http.Client
 +}
 +
-+func newRouterOSClient(target *RouterOSDeployConfig) *routerOSClient {
++func newRouterOSClient(target *RouterOSDeployConfig) (*routerOSClient, error) {
++	password, err := readSecret(target.PasswordFile, target.PasswordEnv)
++	if err != nil {
++		return nil, fmt.Errorf("failed to read the RouterOS password: %v", err)
++	}
 +	transport := http.DefaultTransport.(*http.Transport).Clone()
 +	transport.TLSClientConfig = &tls.Config{
 +		ServerName:         target.ServerName,
@@ -200,9 +202,9 @@ index 0000000..a0d3876
 +	return &routerOSClient{
 +		baseURL:  strings.TrimRight(target.URL, "/") + "/rest",
 +		username: target.Username,
-+		password: os.Getenv(target.PasswordEnv),
++		password: password,
 +		http:     &http.Client{Transport: transport, Timeout: 30 * time.Second},
-+	}
++	}, nil
 +}
 +
 +func (c *routerOSClient) do(method, path string, query url.Values, body, result any) error {
@@ -413,8 +415,12 @@ index 0000000..a0d3876
 +		return
 +	}
 +	material, err := routerOSMaterialFromDisk(certConfig)
++	var client *routerOSClient
 +	if err == nil {
-+		err = newRouterOSClient(target).deploy(target, material)
++		client, err = newRouterOSClient(target)
++	}
++	if err == nil {
++		err = client.deploy(target, material)
 +	}
 +	if err != nil {
 +		log.Error().Str("router", target.URL).Str("certificate", certConfig.FileConfig.Certificate.Path).Msgf("failed to install the certificate on RouterOS; the next check tries again: %v", err)
@@ -422,10 +428,10 @@ index 0000000..a0d3876
 +}
 diff --git a/packages/cmd/agent_cert_routeros_test.go b/packages/cmd/agent_cert_routeros_test.go
 new file mode 100644
-index 0000000..cf80621
+index 0000000..96572d5
 --- /dev/null
 +++ b/packages/cmd/agent_cert_routeros_test.go
-@@ -0,0 +1,351 @@
+@@ -0,0 +1,376 @@
 +package cmd
 +
 +import (
@@ -603,6 +609,13 @@ index 0000000..cf80621
 +	return cfg
 +}
 +
++func newTestRouterOSClient(t *testing.T, cfg *AgentCertificateConfig) *routerOSClient {
++	t.Helper()
++	client, err := newRouterOSClient(cfg.RouterOS)
++	require.NoError(t, err)
++	return client
++}
++
 +func newRouterOSTestMaterial(t *testing.T, cfg *AgentCertificateConfig, chain pkcs12TestChain) *routerOSMaterial {
 +	t.Helper()
 +	material, err := newRouterOSMaterial(cfg, chain.leafPEM, chain.chainPEM, chain.keyPEM)
@@ -627,7 +640,7 @@ index 0000000..cf80621
 +
 +	cfg := newRouterOSTestConfig(t, routerURL)
 +	chain := newPKCS12TestChain(t, time.Now().Add(90*24*time.Hour))
-+	require.NoError(t, newRouterOSClient(cfg.RouterOS).deploy(cfg.RouterOS, newRouterOSTestMaterial(t, cfg, chain)))
++	require.NoError(t, newTestRouterOSClient(t, cfg).deploy(cfg.RouterOS, newRouterOSTestMaterial(t, cfg, chain)))
 +
 +	assert.Equal(t, "dns-1234", router.services["www-ssl"].Certificate)
 +	assert.Empty(t, router.services["api-ssl"].Certificate)
@@ -645,7 +658,7 @@ index 0000000..cf80621
 +	cfg := newRouterOSTestConfig(t, routerURL)
 +	material := newRouterOSTestMaterial(t, cfg, newPKCS12TestChain(t, time.Now().Add(90*24*time.Hour)))
 +
-+	client := newRouterOSClient(cfg.RouterOS)
++	client := newTestRouterOSClient(t, cfg)
 +	require.NoError(t, client.deploy(cfg.RouterOS, material))
 +	router.writes = nil
 +	require.NoError(t, client.deploy(cfg.RouterOS, material))
@@ -658,7 +671,7 @@ index 0000000..cf80621
 +	router.services["api-ssl"].Certificate = "dns-1"
 +
 +	cfg := newRouterOSTestConfig(t, routerURL)
-+	require.NoError(t, newRouterOSClient(cfg.RouterOS).deploy(cfg.RouterOS, newRouterOSTestMaterial(t, cfg, newPKCS12TestChain(t, time.Now().Add(90*24*time.Hour)))))
++	require.NoError(t, newTestRouterOSClient(t, cfg).deploy(cfg.RouterOS, newRouterOSTestMaterial(t, cfg, newPKCS12TestChain(t, time.Now().Add(90*24*time.Hour)))))
 +
 +	assert.Contains(t, router.names(), "dns-1")
 +	assert.Equal(t, "dns-1", router.services["api-ssl"].Certificate)
@@ -671,7 +684,7 @@ index 0000000..cf80621
 +	material := newRouterOSTestMaterial(t, cfg, chain)
 +	router.add("imported-by-hand", material.leaf, true)
 +
-+	err := newRouterOSClient(cfg.RouterOS).deploy(cfg.RouterOS, material)
++	err := newTestRouterOSClient(t, cfg).deploy(cfg.RouterOS, material)
 +	require.Error(t, err)
 +	assert.Contains(t, err.Error(), "imported-by-hand")
 +	assert.Empty(t, router.writes)
@@ -682,7 +695,7 @@ index 0000000..cf80621
 +	cfg := newRouterOSTestConfig(t, routerURL)
 +	cfg.RouterOS.Services = []string{"sstp"}
 +
-+	err := newRouterOSClient(cfg.RouterOS).deploy(cfg.RouterOS, newRouterOSTestMaterial(t, cfg, newPKCS12TestChain(t, time.Now().Add(90*24*time.Hour))))
++	err := newTestRouterOSClient(t, cfg).deploy(cfg.RouterOS, newRouterOSTestMaterial(t, cfg, newPKCS12TestChain(t, time.Now().Add(90*24*time.Hour))))
 +	require.Error(t, err)
 +	assert.Contains(t, err.Error(), `"sstp"`)
 +}
@@ -707,6 +720,17 @@ index 0000000..cf80621
 +	assert.Equal(t, "dns-1234", router.services["www-ssl"].Certificate)
 +}
 +
++func TestRouterOSDeploy_ReadsPasswordFile(t *testing.T) {
++	router, routerURL := newFakeRouterOS(t)
++	cfg := newRouterOSTestConfig(t, routerURL)
++	cfg.RouterOS.PasswordEnv = ""
++	cfg.RouterOS.PasswordFile = filepath.Join(t.TempDir(), "routeros-password")
++	require.NoError(t, os.WriteFile(cfg.RouterOS.PasswordFile, []byte(routerOSTestPassword+"\n"), 0400))
++
++	require.NoError(t, newTestRouterOSClient(t, cfg).deploy(cfg.RouterOS, newRouterOSTestMaterial(t, cfg, newPKCS12TestChain(t, time.Now().Add(90*24*time.Hour)))))
++	assert.Equal(t, "dns-1234", router.services["www-ssl"].Certificate)
++}
++
 +func TestWriteCertificateFiles_RouterOSFailureKeepsFiles(t *testing.T) {
 +	cfg := newRouterOSTestConfig(t, "http://127.0.0.1:1")
 +	chain := newPKCS12TestChain(t, time.Now().Add(90*24*time.Hour))
@@ -728,6 +752,8 @@ index 0000000..cf80621
 +
 +func TestValidateRouterOSDeploy(t *testing.T) {
 +	t.Setenv(routerOSTestPasswordEnv, routerOSTestPassword)
++	passwordFile := filepath.Join(t.TempDir(), "routeros-password")
++	require.NoError(t, os.WriteFile(passwordFile, []byte(routerOSTestPassword+"\n"), 0400))
 +	valid := func() *AgentCertificateConfig {
 +		cfg := newResumeTestConfig(t.TempDir())
 +		cfg.RouterOS = &RouterOSDeployConfig{URL: "https://10.0.0.1:8443", Username: "certagent", PasswordEnv: routerOSTestPasswordEnv, CertificateName: "dns-htz"}
@@ -743,8 +769,13 @@ index 0000000..cf80621
 +		{name: "valid", mutate: func(*AgentCertificateConfig) {}},
 +		{name: "bad url", mutate: func(c *AgentCertificateConfig) { c.RouterOS.URL = "10.0.0.1" }, wantErr: "'routeros.url'"},
 +		{name: "no username", mutate: func(c *AgentCertificateConfig) { c.RouterOS.Username = "" }, wantErr: "'routeros.username'"},
-+		{name: "no password-env", mutate: func(c *AgentCertificateConfig) { c.RouterOS.PasswordEnv = "" }, wantErr: "'routeros.password-env'"},
++		{name: "no password source", mutate: func(c *AgentCertificateConfig) { c.RouterOS.PasswordEnv = "" }, wantErr: "'routeros.password-file' or 'routeros.password-env' is required"},
 +		{name: "password unset", mutate: func(c *AgentCertificateConfig) { c.RouterOS.PasswordEnv = "TEST_ROUTEROS_UNSET" }, wantErr: "TEST_ROUTEROS_UNSET"},
++		{name: "password from file", mutate: func(c *AgentCertificateConfig) {
++			c.RouterOS.PasswordEnv = ""
++			c.RouterOS.PasswordFile = passwordFile
++		}},
++		{name: "both password sources", mutate: func(c *AgentCertificateConfig) { c.RouterOS.PasswordFile = passwordFile }, wantErr: "set only one"},
 +		{name: "bad name", mutate: func(c *AgentCertificateConfig) { c.RouterOS.CertificateName = "dns htz" }, wantErr: "'routeros.certificate-name'"},
 +		{name: "no key on disk", mutate: func(c *AgentCertificateConfig) { c.FileConfig.PrivateKey.Path = "" }, wantErr: "'file-output.private-key.path'"},
 +		{name: "csr", mutate: func(c *AgentCertificateConfig) { c.CSR = "csr" }, wantErr: "needs the private key"},
