@@ -1,0 +1,779 @@
+diff --git a/packages/cmd/agent.go b/packages/cmd/agent.go
+index 19a9121..2aa38da 100644
+--- a/packages/cmd/agent.go
++++ b/packages/cmd/agent.go
+@@ -282,6 +282,7 @@ type AgentCertificateConfig struct {
+ 			PasswordEnv string `yaml:"password-env,omitempty"`
+ 		} `yaml:"pkcs12,omitempty"`
+ 	} `yaml:"file-output,omitempty"`
++	RouterOS *RouterOSDeployConfig `yaml:"routeros,omitempty"`
+ }
+ 
+ func (c *AgentCertificateConfig) HasCertificateID() bool {
+@@ -2205,6 +2206,9 @@ func validateCertificateSourceConfig(version string, certificates *[]AgentCertif
+ 		if err := validatePKCS12Output(certIndex, &cert); err != nil {
+ 			return err
+ 		}
++		if err := validateRouterOSDeploy(certIndex, &cert); err != nil {
++			return err
++		}
+ 
+ 		if cert.HasCertificateID() {
+ 			if cert.ProjectName != "" {
+@@ -3207,6 +3211,8 @@ func (tm *AgentManager) writeCertificateFiles(certificate *AgentCertificateConfi
+ 		}
+ 	}
+ 
++	ensureRouterOSDeployment(certificate)
++
+ 	return nil
+ }
+ 
+@@ -3435,6 +3441,9 @@ func (tm *AgentManager) CheckCertificateRenewals() {
+ 		}
+ 		if !tm.ShouldRenewCertificate(cert.ID) {
+ 			state.NextRenewalCheck = nextCertificateCheck(&cert.Certificate, state.ExpiresAt, time.Now())
++			tm.mutex.Unlock()
++			ensureRouterOSDeployment(&cert.Certificate)
++			tm.mutex.Lock()
+ 			continue
+ 		}
+ 
+diff --git a/packages/cmd/agent_cert_resume.go b/packages/cmd/agent_cert_resume.go
+index dca15bd..d105073 100644
+--- a/packages/cmd/agent_cert_resume.go
++++ b/packages/cmd/agent_cert_resume.go
+@@ -229,6 +229,8 @@ func (tm *AgentManager) resumeCertificateFromDisk(certificateId int, certConfig
+ 		}
+ 	}
+ 
++	ensureRouterOSDeployment(certConfig)
++
+ 	tm.mutex.Lock()
+ 	defer tm.mutex.Unlock()
+ 
+diff --git a/packages/cmd/agent_cert_routeros.go b/packages/cmd/agent_cert_routeros.go
+new file mode 100644
+index 0000000..a0d3876
+--- /dev/null
++++ b/packages/cmd/agent_cert_routeros.go
+@@ -0,0 +1,362 @@
++package cmd
++
++import (
++	"bytes"
++	"crypto/sha256"
++	"crypto/tls"
++	"crypto/x509"
++	"encoding/hex"
++	"encoding/json"
++	"encoding/pem"
++	"errors"
++	"fmt"
++	"io"
++	"math/big"
++	"net/http"
++	"net/url"
++	"os"
++	"regexp"
++	"strings"
++	"time"
++
++	"github.com/rs/zerolog/log"
++)
++
++// RouterOSDeployConfig installs the certificate on a MikroTik router through its REST API.
++// The agent owns every certificate named <certificate-name>-<serial>: it imports the current
++// one, points the listed services at it and removes the previous ones no service uses.
++type RouterOSDeployConfig struct {
++	URL                string   `yaml:"url"`
++	Username           string   `yaml:"username"`
++	PasswordEnv        string   `yaml:"password-env"`
++	ServerName         string   `yaml:"server-name,omitempty"`
++	InsecureSkipVerify bool     `yaml:"insecure-skip-verify,omitempty"`
++	CertificateName    string   `yaml:"certificate-name"`
++	Services           []string `yaml:"services,omitempty"`
++}
++
++var routerOSCertificateNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
++
++func validateRouterOSDeploy(certIndex int, cert *AgentCertificateConfig) error {
++	target := cert.RouterOS
++	if target == nil {
++		return nil
++	}
++	parsed, err := url.Parse(target.URL)
++	if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" {
++		return fmt.Errorf("certificate %d: 'routeros.url' must be an http(s) URL of the router, such as https://192.168.88.1", certIndex)
++	}
++	if target.Username == "" {
++		return fmt.Errorf("certificate %d: 'routeros.username' is required", certIndex)
++	}
++	if target.PasswordEnv == "" {
++		return fmt.Errorf("certificate %d: 'routeros.password-env' is required", certIndex)
++	}
++	if os.Getenv(target.PasswordEnv) == "" {
++		return fmt.Errorf("certificate %d: environment variable %s named by 'routeros.password-env' is not set", certIndex, target.PasswordEnv)
++	}
++	if !routerOSCertificateNamePattern.MatchString(target.CertificateName) {
++		return fmt.Errorf("certificate %d: 'routeros.certificate-name' must be letters, digits, '.', '_' or '-'", certIndex)
++	}
++	if cert.FileConfig.PrivateKey.Path == "" {
++		return fmt.Errorf("certificate %d: 'routeros' needs 'file-output.private-key.path' to read the key it installs", certIndex)
++	}
++	if cert.CSR != "" || cert.CSRPath != "" {
++		return fmt.Errorf("certificate %d: 'routeros' needs the private key, which stays with the requester when 'csr' or 'csr-path' is used", certIndex)
++	}
++	return nil
++}
++
++type routerOSMaterial struct {
++	leaf    *x509.Certificate
++	leafPEM string
++	keyPEM  string
++	chain   []*x509.Certificate
++}
++
++func newRouterOSMaterial(certConfig *AgentCertificateConfig, certificate, chain, privateKey string) (*routerOSMaterial, error) {
++	if privateKey == "" {
++		return nil, errors.New("Infisical returned no private key for this certificate (expected for ACME or CSR issuance)")
++	}
++	blocks := pemCertificateBlocks([]byte(certificate))
++	if len(blocks) == 0 {
++		return nil, errors.New("the certificate is not a PEM-encoded X.509 certificate")
++	}
++	leaf, err := x509.ParseCertificate(blocks[0])
++	if err != nil {
++		return nil, fmt.Errorf("failed to parse the certificate: %v", err)
++	}
++
++	material := &routerOSMaterial{
++		leaf:    leaf,
++		leafPEM: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw})),
++		keyPEM:  privateKey,
++	}
++	for _, der := range append(blocks[1:], pemCertificateBlocks([]byte(chainToWrite(certConfig, chain)))...) {
++		parsed, err := x509.ParseCertificate(der)
++		if err != nil {
++			return nil, fmt.Errorf("failed to parse the certificate chain: %v", err)
++		}
++		material.chain = append(material.chain, parsed)
++	}
++	return material, nil
++}
++
++// routerOSMaterialFromDisk reads what the agent wrote, so a resumed or periodically checked
++// certificate is installed without asking Infisical for the key again.
++func routerOSMaterialFromDisk(certConfig *AgentCertificateConfig) (*routerOSMaterial, error) {
++	certificate, err := os.ReadFile(certConfig.FileConfig.Certificate.Path)
++	if err != nil {
++		return nil, err
++	}
++	privateKey, err := os.ReadFile(certConfig.FileConfig.PrivateKey.Path)
++	if err != nil {
++		return nil, err
++	}
++	var chain []byte
++	if !certConfig.FileConfig.CombineCertificateChain && certConfig.FileConfig.Chain.Path != "" {
++		if chain, err = os.ReadFile(certConfig.FileConfig.Chain.Path); err != nil && !os.IsNotExist(err) {
++			return nil, err
++		}
++	}
++	return newRouterOSMaterial(certConfig, string(certificate), string(chain), string(privateKey))
++}
++
++type routerOSClient struct {
++	baseURL  string
++	username string
++	password string
++	http     *http.Client
++}
++
++func newRouterOSClient(target *RouterOSDeployConfig) *routerOSClient {
++	transport := http.DefaultTransport.(*http.Transport).Clone()
++	transport.TLSClientConfig = &tls.Config{
++		ServerName:         target.ServerName,
++		InsecureSkipVerify: target.InsecureSkipVerify,
++	}
++	// Repointing www-ssl restarts it, which drops any idle connection to it.
++	transport.DisableKeepAlives = true
++	return &routerOSClient{
++		baseURL:  strings.TrimRight(target.URL, "/") + "/rest",
++		username: target.Username,
++		password: os.Getenv(target.PasswordEnv),
++		http:     &http.Client{Transport: transport, Timeout: 30 * time.Second},
++	}
++}
++
++func (c *routerOSClient) do(method, path string, query url.Values, body, result any) error {
++	endpoint := c.baseURL + path
++	if len(query) > 0 {
++		endpoint += "?" + query.Encode()
++	}
++
++	var payload []byte
++	if body != nil {
++		var err error
++		if payload, err = json.Marshal(body); err != nil {
++			return err
++		}
++	}
++
++	var lastErr error
++	for attempt := 0; attempt < 3; attempt++ {
++		if attempt > 0 {
++			time.Sleep(2 * time.Second)
++		}
++		req, err := http.NewRequest(method, endpoint, bytes.NewReader(payload))
++		if err != nil {
++			return err
++		}
++		req.SetBasicAuth(c.username, c.password)
++		req.Header.Set("Content-Type", "application/json")
++
++		resp, err := c.http.Do(req)
++		if err != nil {
++			lastErr = err
++			continue
++		}
++		data, err := io.ReadAll(resp.Body)
++		resp.Body.Close()
++		if err != nil {
++			lastErr = err
++			continue
++		}
++		if resp.StatusCode >= 300 {
++			return fmt.Errorf("%s %s: %s: %s", method, path, resp.Status, strings.TrimSpace(string(data)))
++		}
++		if result == nil || len(data) == 0 {
++			return nil
++		}
++		return json.Unmarshal(data, result)
++	}
++	return fmt.Errorf("%s %s: %v", method, path, lastErr)
++}
++
++type routerOSCertificate struct {
++	ID           string `json:".id"`
++	Name         string `json:"name"`
++	SerialNumber string `json:"serial-number"`
++	Fingerprint  string `json:"fingerprint"`
++	PrivateKey   string `json:"private-key"`
++}
++
++type routerOSService struct {
++	ID          string `json:".id"`
++	Name        string `json:"name"`
++	Certificate string `json:"certificate"`
++}
++
++func (c *routerOSClient) certificates() ([]routerOSCertificate, error) {
++	var certs []routerOSCertificate
++	err := c.do(http.MethodGet, "/certificate", url.Values{".proplist": {".id,name,serial-number,fingerprint,private-key"}}, nil, &certs)
++	return certs, err
++}
++
++func (c *routerOSClient) services() ([]routerOSService, error) {
++	var services []routerOSService
++	err := c.do(http.MethodGet, "/ip/service", url.Values{".proplist": {".id,name,certificate"}}, nil, &services)
++	return services, err
++}
++
++func (c *routerOSClient) importPEM(pemData, name string, trusted bool) error {
++	body := map[string]string{"pem": pemData}
++	if name != "" {
++		body["name"] = name
++	}
++	if !trusted {
++		body["trusted"] = "no"
++	}
++	return c.do(http.MethodPost, "/certificate/import", nil, body, nil)
++}
++
++func routerOSSerialName(prefix string, serial *big.Int) string {
++	return prefix + "-" + serial.Text(16)
++}
++
++func fingerprintSHA256(cert *x509.Certificate) string {
++	sum := sha256.Sum256(cert.Raw)
++	return hex.EncodeToString(sum[:])
++}
++
++// deploy is idempotent: every step first checks the router and changes only what differs.
++func (c *routerOSClient) deploy(target *RouterOSDeployConfig, material *routerOSMaterial) error {
++	desired := routerOSSerialName(target.CertificateName, material.leaf.SerialNumber)
++
++	certs, err := c.certificates()
++	if err != nil {
++		return err
++	}
++	byFingerprint := map[string]routerOSCertificate{}
++	for _, cert := range certs {
++		byFingerprint[strings.ToLower(cert.Fingerprint)] = cert
++	}
++
++	installed, present := byFingerprint[fingerprintSHA256(material.leaf)]
++	if present && installed.Name != desired {
++		return fmt.Errorf("the certificate is already on the router as %q, not %q; rename or remove that entry", installed.Name, desired)
++	}
++	if !present {
++		// Importing the leaf alone keeps the name unique: with the chain in the same PEM every
++		// entry would get this name, and a service set to it may pick one without the key.
++		if err := c.importPEM(material.leafPEM, desired, false); err != nil {
++			return err
++		}
++	}
++	if !present || installed.PrivateKey != "true" {
++		if err := c.importPEM(material.keyPEM, "", false); err != nil {
++			return err
++		}
++	}
++
++	for _, ca := range material.chain {
++		fingerprint := fingerprintSHA256(ca)
++		if _, ok := byFingerprint[fingerprint]; ok {
++			continue
++		}
++		caPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Raw}))
++		if err := c.importPEM(caPEM, target.CertificateName+"-ca-"+fingerprint[:16], true); err != nil {
++			return err
++		}
++		byFingerprint[fingerprint] = routerOSCertificate{}
++	}
++
++	certs, err = c.certificates()
++	if err != nil {
++		return err
++	}
++	var current *routerOSCertificate
++	for i := range certs {
++		if certs[i].Name == desired {
++			current = &certs[i]
++		}
++	}
++	if current == nil || current.PrivateKey != "true" {
++		return fmt.Errorf("after import the router holds no %q with its private key", desired)
++	}
++
++	services, err := c.services()
++	if err != nil {
++		return err
++	}
++	inUse := map[string]bool{}
++	for _, wanted := range target.Services {
++		found := false
++		for _, service := range services {
++			if service.Name != wanted {
++				continue
++			}
++			found = true
++			if service.Certificate != desired {
++				if err := c.do(http.MethodPatch, "/ip/service/"+service.ID, nil, map[string]string{"certificate": desired}, nil); err != nil {
++					return err
++				}
++				log.Info().Str("service", wanted).Str("certificate", desired).Msg("pointed RouterOS service at the certificate")
++			}
++		}
++		if !found {
++			return fmt.Errorf("the router has no service %q", wanted)
++		}
++	}
++
++	if services, err = c.services(); err != nil {
++		return err
++	}
++	for _, service := range services {
++		inUse[service.Certificate] = true
++	}
++
++	for _, cert := range certs {
++		if cert.Name == desired || inUse[cert.Name] || !isAgentRouterOSCertificate(target.CertificateName, cert) {
++			continue
++		}
++		if err := c.do(http.MethodDelete, "/certificate/"+cert.ID, nil, nil, nil); err != nil {
++			return err
++		}
++		log.Info().Str("certificate", cert.Name).Msg("removed the previous certificate from RouterOS")
++	}
++	return nil
++}
++
++// isAgentRouterOSCertificate matches only entries this agent named: <prefix>-<serial>, where
++// the serial in the name is the entry's own serial number.
++func isAgentRouterOSCertificate(prefix string, cert routerOSCertificate) bool {
++	serial, ok := new(big.Int).SetString(strings.TrimPrefix(strings.ToLower(cert.SerialNumber), "0x"), 16)
++	return ok && cert.Name == routerOSSerialName(prefix, serial)
++}
++
++// ensureRouterOSDeployment installs the certificate the agent has on disk. A failure is
++// logged, never returned: the certificate itself is fine, and the next check tries again.
++func ensureRouterOSDeployment(certConfig *AgentCertificateConfig) {
++	target := certConfig.RouterOS
++	if target == nil {
++		return
++	}
++	material, err := routerOSMaterialFromDisk(certConfig)
++	if err == nil {
++		err = newRouterOSClient(target).deploy(target, material)
++	}
++	if err != nil {
++		log.Error().Str("router", target.URL).Str("certificate", certConfig.FileConfig.Certificate.Path).Msgf("failed to install the certificate on RouterOS; the next check tries again: %v", err)
++	}
++}
+diff --git a/packages/cmd/agent_cert_routeros_test.go b/packages/cmd/agent_cert_routeros_test.go
+new file mode 100644
+index 0000000..cf80621
+--- /dev/null
++++ b/packages/cmd/agent_cert_routeros_test.go
+@@ -0,0 +1,351 @@
++package cmd
++
++import (
++	"crypto"
++	"crypto/x509"
++	"encoding/json"
++	"encoding/pem"
++	"fmt"
++	"math/big"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/Infisical/infisical-merge/packages/api"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++const (
++	routerOSTestPasswordEnv = "TEST_ROUTEROS_PASSWORD"
++	routerOSTestPassword    = "router-secret"
++)
++
++type fakeRouterOSCertificate struct {
++	id, name, serial, fingerprint string
++	cert                          *x509.Certificate
++	privateKey                    bool
++}
++
++type fakeRouterOS struct {
++	mu       sync.Mutex
++	nextID   int
++	certs    []*fakeRouterOSCertificate
++	services map[string]*routerOSService
++	writes   []string
++}
++
++func newFakeRouterOS(t *testing.T) (*fakeRouterOS, string) {
++	t.Helper()
++	router := &fakeRouterOS{services: map[string]*routerOSService{}}
++	for _, name := range []string{"www-ssl", "api-ssl"} {
++		router.services[name] = &routerOSService{ID: router.newID(), Name: name}
++	}
++	server := httptest.NewServer(http.HandlerFunc(router.serve))
++	t.Cleanup(server.Close)
++	return router, server.URL
++}
++
++func (r *fakeRouterOS) newID() string {
++	r.nextID++
++	return fmt.Sprintf("*%X", r.nextID)
++}
++
++func (r *fakeRouterOS) add(name string, cert *x509.Certificate, privateKey bool) {
++	r.certs = append(r.certs, &fakeRouterOSCertificate{
++		id: r.newID(), name: name, serial: cert.SerialNumber.Text(16),
++		fingerprint: fingerprintSHA256(cert), cert: cert, privateKey: privateKey,
++	})
++}
++
++func (r *fakeRouterOS) names() []string {
++	var names []string
++	for _, cert := range r.certs {
++		names = append(names, cert.name)
++	}
++	return names
++}
++
++func (r *fakeRouterOS) serve(w http.ResponseWriter, req *http.Request) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++
++	if user, password, ok := req.BasicAuth(); !ok || user != "certagent" || password != routerOSTestPassword {
++		http.Error(w, `{"error":401,"message":"Unauthorized"}`, http.StatusUnauthorized)
++		return
++	}
++	if req.Header.Get("Content-Type") != "application/json" {
++		http.Error(w, `{"error":415}`, http.StatusUnsupportedMediaType)
++		return
++	}
++	if req.Method != http.MethodGet {
++		r.writes = append(r.writes, req.Method+" "+req.URL.Path)
++	}
++
++	var body map[string]string
++	if req.ContentLength > 0 {
++		_ = json.NewDecoder(req.Body).Decode(&body)
++	}
++
++	switch {
++	case req.Method == http.MethodGet && req.URL.Path == "/rest/certificate":
++		var out []routerOSCertificate
++		for _, c := range r.certs {
++			out = append(out, routerOSCertificate{ID: c.id, Name: c.name, SerialNumber: c.serial, Fingerprint: c.fingerprint, PrivateKey: fmt.Sprint(c.privateKey)})
++		}
++		_ = json.NewEncoder(w).Encode(out)
++	case req.Method == http.MethodGet && req.URL.Path == "/rest/ip/service":
++		var out []routerOSService
++		for _, s := range r.services {
++			out = append(out, *s)
++		}
++		_ = json.NewEncoder(w).Encode(out)
++	case req.Method == http.MethodPost && req.URL.Path == "/rest/certificate/import":
++		block, _ := pem.Decode([]byte(body["pem"]))
++		if block == nil {
++			http.Error(w, `{"error":400}`, http.StatusBadRequest)
++			return
++		}
++		if block.Type == "CERTIFICATE" {
++			cert, err := x509.ParseCertificate(block.Bytes)
++			if err != nil {
++				http.Error(w, `{"error":400}`, http.StatusBadRequest)
++				return
++			}
++			r.add(body["name"], cert, false)
++		} else {
++			key, err := parsePrivateKeyPEM(body["pem"])
++			if err != nil {
++				http.Error(w, `{"error":400}`, http.StatusBadRequest)
++				return
++			}
++			signer, ok := key.(crypto.Signer)
++			if !ok {
++				http.Error(w, `{"error":400}`, http.StatusBadRequest)
++				return
++			}
++			for _, c := range r.certs {
++				if pub, ok := c.cert.PublicKey.(interface{ Equal(crypto.PublicKey) bool }); ok && pub.Equal(signer.Public()) {
++					c.privateKey = true
++				}
++			}
++		}
++		_, _ = w.Write([]byte(`[]`))
++	case req.Method == http.MethodPatch && strings.HasPrefix(req.URL.Path, "/rest/ip/service/"):
++		id := strings.TrimPrefix(req.URL.Path, "/rest/ip/service/")
++		for _, s := range r.services {
++			if s.ID == id {
++				s.Certificate = body["certificate"]
++				_ = json.NewEncoder(w).Encode(s)
++				return
++			}
++		}
++		http.NotFound(w, req)
++	case req.Method == http.MethodDelete && strings.HasPrefix(req.URL.Path, "/rest/certificate/"):
++		id := strings.TrimPrefix(req.URL.Path, "/rest/certificate/")
++		for i, c := range r.certs {
++			if c.id == id {
++				r.certs = append(r.certs[:i], r.certs[i+1:]...)
++				w.WriteHeader(http.StatusNoContent)
++				return
++			}
++		}
++		http.NotFound(w, req)
++	default:
++		http.NotFound(w, req)
++	}
++}
++
++func newRouterOSTestConfig(t *testing.T, routerURL string) *AgentCertificateConfig {
++	t.Helper()
++	t.Setenv(routerOSTestPasswordEnv, routerOSTestPassword)
++	cfg := newResumeTestConfig(t.TempDir())
++	cfg.RouterOS = &RouterOSDeployConfig{
++		URL:             routerURL,
++		Username:        "certagent",
++		PasswordEnv:     routerOSTestPasswordEnv,
++		CertificateName: "dns",
++		Services:        []string{"www-ssl"},
++	}
++	return cfg
++}
++
++func newRouterOSTestMaterial(t *testing.T, cfg *AgentCertificateConfig, chain pkcs12TestChain) *routerOSMaterial {
++	t.Helper()
++	material, err := newRouterOSMaterial(cfg, chain.leafPEM, chain.chainPEM, chain.keyPEM)
++	require.NoError(t, err)
++	return material
++}
++
++func otherTestCertificate(t *testing.T, serial int64) *x509.Certificate {
++	t.Helper()
++	block, _ := pem.Decode([]byte(newTestCertificatePEM(t, serial, time.Now().Add(-time.Hour), time.Now().Add(time.Hour))))
++	cert, err := x509.ParseCertificate(block.Bytes)
++	require.NoError(t, err)
++	return cert
++}
++
++func TestRouterOSDeploy_InstallsCertificateAndRetiresPrevious(t *testing.T) {
++	router, routerURL := newFakeRouterOS(t)
++	router.add("dns-1", otherTestCertificate(t, 1), true)
++	router.add("dns-ca-manual", otherTestCertificate(t, 2), false)
++	router.add("letsencrypt", otherTestCertificate(t, 3), true)
++	router.services["www-ssl"].Certificate = "dns-1"
++
++	cfg := newRouterOSTestConfig(t, routerURL)
++	chain := newPKCS12TestChain(t, time.Now().Add(90*24*time.Hour))
++	require.NoError(t, newRouterOSClient(cfg.RouterOS).deploy(cfg.RouterOS, newRouterOSTestMaterial(t, cfg, chain)))
++
++	assert.Equal(t, "dns-1234", router.services["www-ssl"].Certificate)
++	assert.Empty(t, router.services["api-ssl"].Certificate)
++	assert.ElementsMatch(t, []string{"dns-ca-manual", "letsencrypt", "dns-1234", "dns-ca-" + fingerprintSHA256(chain.intermediate)[:16]}, router.names())
++	for _, c := range router.certs {
++		if c.name == "dns-1234" {
++			assert.True(t, c.privateKey)
++		}
++		assert.NotEqual(t, fingerprintSHA256(chain.root), c.fingerprint, "the self-signed root stays off the router by default")
++	}
++}
++
++func TestRouterOSDeploy_IsIdempotent(t *testing.T) {
++	router, routerURL := newFakeRouterOS(t)
++	cfg := newRouterOSTestConfig(t, routerURL)
++	material := newRouterOSTestMaterial(t, cfg, newPKCS12TestChain(t, time.Now().Add(90*24*time.Hour)))
++
++	client := newRouterOSClient(cfg.RouterOS)
++	require.NoError(t, client.deploy(cfg.RouterOS, material))
++	router.writes = nil
++	require.NoError(t, client.deploy(cfg.RouterOS, material))
++	assert.Empty(t, router.writes)
++}
++
++func TestRouterOSDeploy_KeepsPreviousCertificateAnotherServiceUses(t *testing.T) {
++	router, routerURL := newFakeRouterOS(t)
++	router.add("dns-1", otherTestCertificate(t, 1), true)
++	router.services["api-ssl"].Certificate = "dns-1"
++
++	cfg := newRouterOSTestConfig(t, routerURL)
++	require.NoError(t, newRouterOSClient(cfg.RouterOS).deploy(cfg.RouterOS, newRouterOSTestMaterial(t, cfg, newPKCS12TestChain(t, time.Now().Add(90*24*time.Hour)))))
++
++	assert.Contains(t, router.names(), "dns-1")
++	assert.Equal(t, "dns-1", router.services["api-ssl"].Certificate)
++}
++
++func TestRouterOSDeploy_RefusesCertificateImportedUnderAnotherName(t *testing.T) {
++	router, routerURL := newFakeRouterOS(t)
++	cfg := newRouterOSTestConfig(t, routerURL)
++	chain := newPKCS12TestChain(t, time.Now().Add(90*24*time.Hour))
++	material := newRouterOSTestMaterial(t, cfg, chain)
++	router.add("imported-by-hand", material.leaf, true)
++
++	err := newRouterOSClient(cfg.RouterOS).deploy(cfg.RouterOS, material)
++	require.Error(t, err)
++	assert.Contains(t, err.Error(), "imported-by-hand")
++	assert.Empty(t, router.writes)
++}
++
++func TestRouterOSDeploy_UnknownServiceFails(t *testing.T) {
++	_, routerURL := newFakeRouterOS(t)
++	cfg := newRouterOSTestConfig(t, routerURL)
++	cfg.RouterOS.Services = []string{"sstp"}
++
++	err := newRouterOSClient(cfg.RouterOS).deploy(cfg.RouterOS, newRouterOSTestMaterial(t, cfg, newPKCS12TestChain(t, time.Now().Add(90*24*time.Hour))))
++	require.Error(t, err)
++	assert.Contains(t, err.Error(), `"sstp"`)
++}
++
++func TestWriteCertificateFiles_InstallsOnRouterOS(t *testing.T) {
++	router, routerURL := newFakeRouterOS(t)
++	cfg := newRouterOSTestConfig(t, routerURL)
++	cfg.FileConfig.CombineCertificateChain = true
++	chain := newPKCS12TestChain(t, time.Now().Add(90*24*time.Hour))
++
++	tm := &AgentManager{}
++	require.NoError(t, tm.WriteCertificateFiles(cfg, &api.CertificateResponse{
++		Certificate: &api.CertificateData{
++			Certificate:      chain.leafPEM,
++			CertificateChain: chain.chainPEM,
++			PrivateKey:       chain.keyPEM,
++			SerialNumber:     big.NewInt(pkcs12TestSerial).Text(16),
++			CertificateID:    resumeTestCertificateID,
++		},
++	}))
++
++	assert.Equal(t, "dns-1234", router.services["www-ssl"].Certificate)
++}
++
++func TestWriteCertificateFiles_RouterOSFailureKeepsFiles(t *testing.T) {
++	cfg := newRouterOSTestConfig(t, "http://127.0.0.1:1")
++	chain := newPKCS12TestChain(t, time.Now().Add(90*24*time.Hour))
++
++	tm := &AgentManager{}
++	require.NoError(t, tm.WriteCertificateFiles(cfg, &api.CertificateResponse{
++		Certificate: &api.CertificateData{
++			Certificate:   chain.leafPEM,
++			PrivateKey:    chain.keyPEM,
++			SerialNumber:  big.NewInt(pkcs12TestSerial).Text(16),
++			CertificateID: resumeTestCertificateID,
++		},
++	}))
++
++	record, err := readCertificateStateFile(cfg)
++	require.NoError(t, err)
++	assert.True(t, filesUnchanged(record.Files))
++}
++
++func TestValidateRouterOSDeploy(t *testing.T) {
++	t.Setenv(routerOSTestPasswordEnv, routerOSTestPassword)
++	valid := func() *AgentCertificateConfig {
++		cfg := newResumeTestConfig(t.TempDir())
++		cfg.RouterOS = &RouterOSDeployConfig{URL: "https://10.0.0.1:8443", Username: "certagent", PasswordEnv: routerOSTestPasswordEnv, CertificateName: "dns-htz"}
++		return cfg
++	}
++
++	for _, tc := range []struct {
++		name    string
++		mutate  func(*AgentCertificateConfig)
++		wantErr string
++	}{
++		{name: "not configured", mutate: func(c *AgentCertificateConfig) { c.RouterOS = nil }},
++		{name: "valid", mutate: func(*AgentCertificateConfig) {}},
++		{name: "bad url", mutate: func(c *AgentCertificateConfig) { c.RouterOS.URL = "10.0.0.1" }, wantErr: "'routeros.url'"},
++		{name: "no username", mutate: func(c *AgentCertificateConfig) { c.RouterOS.Username = "" }, wantErr: "'routeros.username'"},
++		{name: "no password-env", mutate: func(c *AgentCertificateConfig) { c.RouterOS.PasswordEnv = "" }, wantErr: "'routeros.password-env'"},
++		{name: "password unset", mutate: func(c *AgentCertificateConfig) { c.RouterOS.PasswordEnv = "TEST_ROUTEROS_UNSET" }, wantErr: "TEST_ROUTEROS_UNSET"},
++		{name: "bad name", mutate: func(c *AgentCertificateConfig) { c.RouterOS.CertificateName = "dns htz" }, wantErr: "'routeros.certificate-name'"},
++		{name: "no key on disk", mutate: func(c *AgentCertificateConfig) { c.FileConfig.PrivateKey.Path = "" }, wantErr: "'file-output.private-key.path'"},
++		{name: "csr", mutate: func(c *AgentCertificateConfig) { c.CSR = "csr" }, wantErr: "needs the private key"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			cfg := valid()
++			tc.mutate(cfg)
++			err := validateRouterOSDeploy(1, cfg)
++			if tc.wantErr == "" {
++				assert.NoError(t, err)
++				return
++			}
++			require.Error(t, err)
++			assert.Contains(t, err.Error(), tc.wantErr)
++		})
++	}
++}
++
++func TestRouterOSMaterialFromDisk_ReadsCombinedChain(t *testing.T) {
++	cfg := newRouterOSTestConfig(t, "https://10.0.0.1")
++	cfg.FileConfig.CombineCertificateChain = true
++	chain := newPKCS12TestChain(t, time.Now().Add(90*24*time.Hour))
++	require.NoError(t, os.MkdirAll(filepath.Dir(cfg.FileConfig.Certificate.Path), 0700))
++	require.NoError(t, os.WriteFile(cfg.FileConfig.Certificate.Path, []byte(chain.leafPEM+chain.chainPEM), 0600))
++	require.NoError(t, os.WriteFile(cfg.FileConfig.PrivateKey.Path, []byte(chain.keyPEM), 0600))
++
++	material, err := routerOSMaterialFromDisk(cfg)
++	require.NoError(t, err)
++	assert.Equal(t, big.NewInt(pkcs12TestSerial), material.leaf.SerialNumber)
++	require.Len(t, material.chain, 2)
++	assert.True(t, material.chain[0].Equal(chain.intermediate))
++}
