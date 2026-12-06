@@ -11,10 +11,12 @@ import struct
 import time
 import uuid
 
+import dns.exception
 import dns.inet
 import dns.message
 import dns.name
 import dns.query
+import dns.rdata
 import dns.rcode
 import dns.rdataclass
 import dns.rdatatype
@@ -184,11 +186,19 @@ def _tkey_query(keyname, keyring, token):
 
 class AdProvider(Rfc2136Provider):
     '''
-    Rfc2136Provider for Active Directory DNS with GSS-TSIG.
+    Rfc2136Provider for Active Directory DNS with GSS-TSIG that owns only what
+    it writes, the way ddo-rfc2136 does.
 
-    host is the DC's FQDN: Kerberos asks for DNS/<host>, so an address cannot
-    work. Credentials are the process's Kerberos ones: a ccache from kinit, or
-    a client keytab in KRB5_CLIENT_KTNAME.
+    Every record it creates gets a TXT marker ``ddo-<type>.<name>`` with
+    ``owned-by=<owner>``. Reading the zone, it sees only records carrying its
+    own marker; AD's records (DCs, ``_msdcs``, client registrations) and other
+    writers' do not exist for it. Each change is one UPDATE whose
+    prerequisites the DC checks itself: a create needs the name and marker
+    absent, an update or delete needs our marker present with our value.
+
+    hosts are DC FQDNs, tried in order: Kerberos asks for DNS/<host>, so an
+    address cannot work. Credentials are the process's Kerberos ones: a ccache
+    from kinit, or a client keytab in KRB5_CLIENT_KTNAME.
 
     Windows DNS signs nothing on zone transfers; they are authorised by the
     zone's SecureSecondaries list alone, so the read is unsigned and this
@@ -197,25 +207,138 @@ class AdProvider(Rfc2136Provider):
     echoes our MIC back, which fails verification here.
     '''
 
-    def __init__(self, id, host, *args, **kwargs):
+    SUPPORTS = {'A', 'AAAA', 'CNAME'}
+    # The apex NS belongs to AD; it is never ours to manage.
+    SUPPORTS_ROOT_NS = False
+
+    def __init__(self, id, hosts, owner, *args, **kwargs):
         for key in ('key_name', 'key_secret', 'key_algorithm'):
             if kwargs.get(key) is not None:
                 raise ValueError(f'{id}: {key} does not apply to GSS-TSIG')
-        if _is_address(host):
-            raise ValueError(f'{id}: host must be the DC FQDN, not {host}')
-        super().__init__(id, host, *args, **kwargs)
-        self.server_fqdn = host.rstrip('.')
+        if isinstance(hosts, str):
+            hosts = [hosts]
+        hosts = [h.rstrip('.') for h in hosts]
+        for host in hosts:
+            if _is_address(host):
+                raise ValueError(f'{id}: hosts must be DC FQDNs, not {host}')
+        if not owner:
+            raise ValueError(f'{id}: owner is required')
+        super().__init__(id, hosts[0], *args, **kwargs)
+        self.hosts = hosts
+        self.owner = owner
+        self._marker_value = f'"owned-by={owner}"'
+        self._server = None
+        # zone name -> (name, type) of rrsets AD holds that are not ours
+        self._foreign = {}
+        # zone name -> (name, type) whose marker is ours but whose data is gone,
+        # e.g. after a delete that removed the record and not the marker
+        self._orphans = {}
 
-    def _gss_keyring(self):
+    # --- markers ---------------------------------------------------------
+
+    @staticmethod
+    def _marker_name(name, _type):
+        label = f'ddo-{_type.lower()}'
+        return f'{label}.{name}' if name else label
+
+    @staticmethod
+    def _parse_marker(name):
+        '''(data name, type) a marker name stands for, or None.'''
+        first, _, rest = name.partition('.')
+        if not first.startswith('ddo-') or first.endswith('-wildcard'):
+            return None
+        return rest, first[4:].upper()
+
+    # --- servers ---------------------------------------------------------
+
+    def _servers(self):
+        '''The DC that answered last, then the rest in order.'''
+        if self._server in self.hosts:
+            yield self._server
+        for host in self.hosts:
+            if host != self._server:
+                yield host
+
+    def _address(self, host):
+        return self._host(host, self.ipv6)
+
+    # --- read ------------------------------------------------------------
+
+    def _transfer(self, zone_name):
+        errors = []
+        for host in self._servers():
+            try:
+                z = dns.zone.from_xfr(
+                    dns.query.xfr(
+                        self._address(host),
+                        zone_name,
+                        port=self.port,
+                        timeout=self.timeout,
+                        lifetime=self.timeout,
+                        relativize=False,
+                    ),
+                    relativize=False,
+                )
+            except (DNSException, OSError, AxfrSourceZoneTransferFailed) as err:
+                self.log.warning('AXFR from %s failed: %s', host, err)
+                errors.append(f'{host}: {err}')
+                continue
+            self._server = host
+            return z
+        raise AxfrSourceZoneTransferFailed('; '.join(errors))
+
+    def zone_records(self, zone, target):
+        z = self._transfer(zone.name)
+        origin = dns.name.from_text(zone.name)
+        rrsets = {}
+        mine = set()
+        for name, ttl, rdata in z.iterate_rdatas():
+            rel = name.relativize(origin).to_text()
+            rel = '' if rel == '@' else rel
+            rdtype = dns.rdatatype.to_text(rdata.rdtype)
+            if rdtype == 'TXT':
+                key = self._parse_marker(rel)
+                if key and rdata.to_text() == self._marker_value:
+                    mine.add(key)
+                    continue
+            if rdtype in self.SUPPORTS:
+                rrsets.setdefault((rel, rdtype), []).append(
+                    Rr(name.to_text(), rdtype, ttl, rdata.to_text())
+                )
+        self._foreign[zone.name] = set(rrsets) - mine
+        self._orphans[zone.name] = mine - set(rrsets)
+        return [rr for key in mine & set(rrsets) for rr in rrsets[key]]
+
+    def _process_desired_zone(self, desired):
+        foreign = self._foreign.get(desired.name, set())
+        foreign_names = {name for name, _ in foreign}
+        cnames = {name for name, _type in foreign if _type == 'CNAME'}
+        for record in list(desired.records):
+            if record.name.startswith('*'):
+                reason = 'AD refuses wildcards over UPDATE'
+            elif (record.name, record._type) in foreign or (
+                record.name in cnames
+                or (record._type == 'CNAME' and record.name in foreign_names)
+            ):
+                reason = 'AD already holds it without our marker'
+            else:
+                continue
+            self.log.warning(
+                'skipping %s %s: %s', record.fqdn, record._type, reason
+            )
+            desired.remove_record(record)
+        return super()._process_desired_zone(desired)
+
+    # --- write -----------------------------------------------------------
+
+    def _gss_keyring(self, host):
         import gssapi
 
         ctx = gssapi.SecurityContext(
-            name=gssapi.Name(
-                f'DNS@{self.server_fqdn}', gssapi.NameType.hostbased_service
-            ),
+            name=gssapi.Name(f'DNS@{host}', gssapi.NameType.hostbased_service),
             usage='initiate',
         )
-        keyname = dns.name.from_text(f'{uuid.uuid4()}.{self.server_fqdn}')
+        keyname = dns.name.from_text(f'{uuid.uuid4()}.{host}')
         keyring = dns.tsig.GSSTSigAdapter(
             {keyname: dns.tsig.Key(keyname, ctx, dns.tsig.GSS_TSIG)}
         )
@@ -223,7 +346,7 @@ class AdProvider(Rfc2136Provider):
         while not ctx.complete:
             response = dns.query.tcp(
                 _tkey_query(keyname, keyring, token),
-                self.host,
+                self._address(host),
                 port=self.port,
                 timeout=self.timeout,
             )
@@ -237,36 +360,79 @@ class AdProvider(Rfc2136Provider):
                 token = ctx.step(response.answer[0][0].key)
         return keyring, keyname
 
-    def _apply(self, plan):
-        desired = plan.desired
-        keyring, keyname = self._gss_keyring()
-
-        for batch in self._batch_changes(plan.changes):
-            update = DnsUpdate(
-                desired.name,
-                keyring=keyring,
-                keyname=keyname,
-                keyalgorithm=dns.tsig.GSS_TSIG,
-            )
-            for change in batch:
-                name, ttl, _type, rdatas = change.record.rrs
-                if isinstance(change, Create):
-                    update.add(name, ttl, _type, *rdatas)
-                elif isinstance(change, Update):
-                    update.replace(name, ttl, _type, *rdatas)
-                else:
-                    update.delete(name, _type, *rdatas)
-
-            self.log.debug(
-                '_apply: zone=%s, num_records=%d', desired.name, len(batch)
-            )
-            r = dns.query.tcp(
-                update, self.host, port=self.port, timeout=self.timeout
-            )
-            if r.rcode() != dns.rcode.NOERROR:
-                raise Rfc2136ProviderUpdateFailed(dns.rcode.to_text(r.rcode()))
-
-        self.log.debug(
-            '_apply: zone=%s, total_changes=%d', desired.name, len(plan.changes)
+    def _update_for(self, zone_name, change, keyring, keyname):
+        record = change.record
+        rrset = record.to_rrset()
+        name = record.fqdn
+        marker = self._marker_name(record.name, record._type)
+        marker_fqdn = f'{marker}.{zone_name}'
+        update = DnsUpdate(
+            zone_name,
+            keyring=keyring,
+            keyname=keyname,
+            keyalgorithm=dns.tsig.GSS_TSIG,
         )
+        ours = dns.rdata.from_text('IN', 'TXT', self._marker_value)
+        if isinstance(change, Create):
+            update.absent(name, record._type)
+            if (record.name, record._type) in self._orphans.get(zone_name, ()):
+                update.present(marker_fqdn, ours)
+            else:
+                update.absent(marker_fqdn, 'TXT')
+                update.add(marker_fqdn, rrset.ttl, ours)
+            update.add(name, rrset.ttl, record._type, *rrset.rdatas)
+        elif isinstance(change, Update):
+            update.present(marker_fqdn, ours)
+            update.replace(name, rrset.ttl, record._type, *rrset.rdatas)
+        else:
+            update.present(marker_fqdn, ours)
+            update.delete(name, record._type)
+            update.delete(marker_fqdn, 'TXT')
+        return update
+
+    def _apply(self, plan):
+        zone_name = plan.desired.name
+        pending = list(plan.changes)
+        failed = []
+        errors = []
+        for host in self._servers():
+            try:
+                keyring, keyname = self._gss_keyring(host)
+            except (DNSException, OSError, AxfrSourceZoneTransferFailed) as err:
+                self.log.warning('GSS-TSIG with %s failed: %s', host, err)
+                errors.append(f'{host}: {err}')
+                continue
+            address = self._address(host)
+            while pending:
+                change = pending[0]
+                update = self._update_for(zone_name, change, keyring, keyname)
+                try:
+                    r = dns.query.tcp(
+                        update, address, port=self.port, timeout=self.timeout
+                    )
+                except (dns.exception.Timeout, OSError) as err:
+                    self.log.warning('UPDATE to %s failed: %s', host, err)
+                    errors.append(f'{host}: {err}')
+                    break
+                pending.pop(0)
+                if r.rcode() != dns.rcode.NOERROR:
+                    rcode = dns.rcode.to_text(r.rcode())
+                    self.log.error(
+                        '%s %s %s refused by %s: %s',
+                        change.__class__.__name__,
+                        change.record.fqdn,
+                        change.record._type,
+                        host,
+                        rcode,
+                    )
+                    failed.append(f'{change.record.fqdn} {rcode}')
+            if not pending:
+                self._server = host
+                break
+        if pending:
+            raise Rfc2136ProviderUpdateFailed(
+                f'no DC reachable: {"; ".join(errors)}'
+            )
+        if failed:
+            raise Rfc2136ProviderUpdateFailed(', '.join(failed))
         return True

@@ -6,6 +6,8 @@ import threading
 import types
 
 import dns.message
+import dns.rdataclass
+import dns.zone
 import dns.name
 import dns.rcode
 import dns.rdatatype
@@ -14,7 +16,7 @@ import dns.tsig
 import dns.tsigkeyring
 import pytest
 import trustme
-from octodns.record import Create, Record
+from octodns.record import Record
 from octodns.zone import Zone
 from octodns_bind import AxfrSourceZoneTransferFailed, Rfc2136ProviderUpdateFailed
 
@@ -144,15 +146,83 @@ def test_tls_source_needs_a_name_for_an_address():
         TlsAxfrSource('technitium', host='127.0.0.1')
 
 
-def test_ad_provider_refuses_address_and_hmac_key():
+OWNER = 'octodns:technitium'
+
+# What AD holds: one record of ours, one of another writer, AD's own DC record
+# with no marker, and our marker left without its record.
+AD_ZONE = """
+$ORIGIN example.com.
+@            300 IN SOA ns.example.com. hostmaster.example.com. 1 3600 600 86400 300
+@            300 IN NS  dc01.example.com.
+app          300 IN A   10.0.0.1
+ddo-a.app    300 IN TXT "owned-by=octodns:technitium"
+legacy       300 IN A   10.0.0.2
+ddo-a.legacy 300 IN TXT "owned-by=ddo-ops:ivn-swarm"
+dc01         300 IN A   10.0.0.3
+ddo-a.gone   300 IN TXT "owned-by=octodns:technitium"
+old          300 IN A   10.0.0.4
+ddo-a.old    300 IN TXT "owned-by=octodns:technitium"
+"""
+
+
+@pytest.fixture
+def provider(monkeypatch):
+    monkeypatch.setattr(AdProvider, '_host', lambda self, host, ipv6: host)
+    p = AdProvider('ad', hosts=['dc01.example.com', 'dc02.example.com'], owner=OWNER)
+    monkeypatch.setattr(
+        p,
+        '_transfer',
+        lambda name: dns.zone.from_text(AD_ZONE, origin=name, relativize=False),
+    )
+    return p
+
+
+def _desired(records):
+    zone = Zone(ZONE, [])
+    for name, _type, value in records:
+        zone.add_record(
+            Record.new(zone, name, {'type': _type, 'ttl': 300, 'value': value})
+        )
+    return zone
+
+
+def test_ad_provider_refuses_bad_config(monkeypatch):
+    monkeypatch.setattr(AdProvider, '_host', lambda self, host, ipv6: host)
     with pytest.raises(ValueError, match='FQDN'):
-        AdProvider('ad', host='10.1.0.10')
+        AdProvider('ad', hosts=['10.1.0.10'], owner=OWNER)
     with pytest.raises(ValueError, match='GSS-TSIG'):
-        AdProvider('ad', host='localhost', key_name=KEY_NAME, key_secret=SECRET)
+        AdProvider('ad', hosts=['dc01.example.com'], owner=OWNER, key_name=KEY_NAME)
+    with pytest.raises(ValueError, match='owner'):
+        AdProvider('ad', hosts=['dc01.example.com'], owner='')
 
 
-def test_ad_provider_reads_unsigned():
-    assert AdProvider('ad', host='localhost')._auth_params() == {}
+def test_ad_provider_sees_only_its_own(provider):
+    zone = Zone(ZONE, [])
+    provider.populate(zone, target=True)
+    assert {(r.name, r._type) for r in zone.records} == {('app', 'A'), ('old', 'A')}
+    assert provider._foreign[ZONE] == {('legacy', 'A'), ('dc01', 'A')}
+    assert provider._orphans[ZONE] == {('gone', 'A')}
+
+
+def test_ad_provider_plans_only_its_own(provider):
+    desired = _desired(
+        [
+            ('app', 'A', '10.0.0.9'),  # ours, changed
+            ('legacy', 'A', '10.0.0.2'),  # another writer's: left alone
+            ('dc01', 'CNAME', 'x.example.com.'),  # collides with AD's record
+            ('*.wild', 'A', '10.0.0.5'),  # AD refuses wildcards
+            ('fresh', 'A', '10.0.0.6'),
+            ('gone', 'A', '10.0.0.7'),
+        ]
+    )
+    plan = provider.plan(desired)
+    got = {(c.__class__.__name__, c.record.name) for c in plan.changes}
+    assert got == {
+        ('Update', 'app'),
+        ('Create', 'fresh'),
+        ('Create', 'gone'),
+        ('Delete', 'old'),
+    }
 
 
 class _FakeContext:
@@ -195,53 +265,102 @@ def fake_gssapi(monkeypatch):
     return contexts
 
 
-def _kerberos_reply(message):
-    response = dns.message.make_response(message)
-    if message.question[0].rdtype == dns.rdatatype.TKEY:
-        tkey = message.additional[0]
-        answer = dns.rrset.RRset(tkey.name, tkey.rdclass, tkey.rdtype)
-        answer.add(tkey[0].replace(key=b'ap-rep'))
-        response.answer.append(answer)
-    return response
+class _FakeDC:
+    '''Answers TKEY with an AP-REP, records UPDATEs, refuses what it is told to.'''
 
+    def __init__(self, down=(), refuse=()):
+        self.down = set(down)
+        self.refuse = set(refuse)
+        self.updates = []
 
-def _plan(provider):
-    desired = Zone(ZONE, [])
-    record = Record.new(
-        desired, 'app', {'type': 'A', 'ttl': 300, 'value': '10.0.0.6'}
-    )
-    desired.add_record(record)
-    return types.SimpleNamespace(desired=desired, changes=[Create(record)])
-
-
-def test_ad_provider_negotiates_then_signs_update(fake_gssapi, monkeypatch):
-    sent = []
-
-    def tcp(message, host, port, timeout):
-        sent.append(message)
-        return _kerberos_reply(message)
-
-    monkeypatch.setattr('dns.query.tcp', tcp)
-    provider = AdProvider('ad', host='localhost')
-    assert provider._apply(_plan(provider))
-
-    ctx = fake_gssapi[0]
-    assert ctx.name == 'DNS@localhost'
-    assert ctx.tokens == [None, b'ap-rep']
-    tkey_query, update = sent
-    assert tkey_query.question[0].rdtype == dns.rdatatype.TKEY
-    assert update.keyalgorithm == dns.tsig.GSS_TSIG
-    assert update.keyname == tkey_query.question[0].name
-
-
-def test_ad_provider_raises_on_refused_update(fake_gssapi, monkeypatch):
-    def tcp(message, host, port, timeout):
-        response = _kerberos_reply(message)
-        if message.question[0].rdtype != dns.rdatatype.TKEY:
-            response.set_rcode(dns.rcode.REFUSED)
+    def __call__(self, message, host, port, timeout):
+        if host in self.down:
+            raise OSError(f'{host} unreachable')
+        response = dns.message.make_response(message)
+        if message.question[0].rdtype == dns.rdatatype.TKEY:
+            tkey = message.additional[0]
+            answer = dns.rrset.RRset(tkey.name, tkey.rdclass, tkey.rdtype)
+            answer.add(tkey[0].replace(key=b'ap-rep'))
+            response.answer.append(answer)
+            return response
+        self.updates.append((host, message))
+        names = {rrset.name.to_text() for rrset in message.update}
+        if names & self.refuse:
+            response.set_rcode(dns.rcode.YXRRSET)
         return response
 
-    monkeypatch.setattr('dns.query.tcp', tcp)
-    provider = AdProvider('ad', host='localhost')
-    with pytest.raises(Rfc2136ProviderUpdateFailed, match='REFUSED'):
-        provider._apply(_plan(provider))
+
+def _wire(rrset):
+    # dnspython keeps the record class and marks NONE/ANY in `deleting`
+    rdclass = rrset.deleting if rrset.deleting is not None else rrset.rdclass
+    return (
+        rrset.name.to_text(),
+        dns.rdataclass.to_text(rdclass),
+        dns.rdatatype.to_text(rrset.rdtype),
+    )
+
+
+def _sections(update):
+    return (
+        sorted(_wire(r) for r in update.prerequisite),
+        sorted(_wire(r) for r in update.update),
+    )
+
+
+def test_ad_provider_guards_every_change(provider, fake_gssapi, monkeypatch):
+    dc = _FakeDC()
+    monkeypatch.setattr('dns.query.tcp', dc)
+    plan = provider.plan(
+        _desired([('app', 'A', '10.0.0.9'), ('fresh', 'A', '10.0.0.6'), ('gone', 'A', '10.0.0.7')])
+    )
+    provider.apply(plan)
+
+    assert fake_gssapi[0].name == 'DNS@dc01.example.com'
+    sent = {}
+    for _, message in dc.updates:
+        prereq, changes = _sections(message)
+        data = next(n for n, _, _ in changes if not n.startswith('ddo-'))
+        sent[data] = (prereq, changes)
+    # create: name and marker must be absent; both are added
+    assert sent['fresh.example.com.'] == (
+        [('ddo-a.fresh.example.com.', 'NONE', 'TXT'), ('fresh.example.com.', 'NONE', 'A')],
+        [('ddo-a.fresh.example.com.', 'IN', 'TXT'), ('fresh.example.com.', 'IN', 'A')],
+    )
+    # update: our marker must be there with our value
+    assert sent['app.example.com.'] == (
+        [('ddo-a.app.example.com.', 'IN', 'TXT')],
+        [('app.example.com.', 'ANY', 'A'), ('app.example.com.', 'IN', 'A')],
+    )
+    # orphaned marker: reuse it instead of requiring it absent
+    assert sent['gone.example.com.'] == (
+        [('ddo-a.gone.example.com.', 'IN', 'TXT'), ('gone.example.com.', 'NONE', 'A')],
+        [('gone.example.com.', 'IN', 'A')],
+    )
+    # delete: our marker must be there; record and marker both go
+    assert sent['old.example.com.'] == (
+        [('ddo-a.old.example.com.', 'IN', 'TXT')],
+        [('ddo-a.old.example.com.', 'ANY', 'TXT'), ('old.example.com.', 'ANY', 'A')],
+    )
+    for _, message in dc.updates:
+        assert message.keyalgorithm == dns.tsig.GSS_TSIG
+
+
+def test_ad_provider_fails_over_to_next_dc(provider, fake_gssapi, monkeypatch):
+    dc = _FakeDC(down={'dc01.example.com'})
+    monkeypatch.setattr('dns.query.tcp', dc)
+    provider.apply(provider.plan(_desired([('fresh', 'A', '10.0.0.6')])))
+    # fresh is created; app and old, ours and not desired, are deleted
+    assert [host for host, _ in dc.updates] == ['dc02.example.com'] * 3
+    assert fake_gssapi[-1].name == 'DNS@dc02.example.com'
+    assert provider._server == 'dc02.example.com'
+
+
+def test_ad_provider_one_refusal_does_not_block_the_rest(
+    provider, fake_gssapi, monkeypatch
+):
+    dc = _FakeDC(refuse={'fresh.example.com.'})
+    monkeypatch.setattr('dns.query.tcp', dc)
+    plan = provider.plan(_desired([('app', 'A', '10.0.0.9'), ('fresh', 'A', '10.0.0.6')]))
+    with pytest.raises(Rfc2136ProviderUpdateFailed, match='fresh.example.com. YXRRSET'):
+        provider.apply(plan)
+    assert len(dc.updates) == 3  # app, fresh, old
