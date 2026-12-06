@@ -1,0 +1,23 @@
+---
+schemaVersion: "2.0.0"
+
+commandTests:
+  - name: "binary carries the release version"
+    command: "/usr/local/bin/dnsweaver"
+    args: ["-version"]
+    expectedOutput: ["\\d+\\.\\d+\\.\\d+"]
+
+  - name: "runs unprivileged"
+    command: "id"
+    args: ["-u", "dnsweaver"]
+    expectedOutput: ["^1000"]
+
+fileExistenceTests:
+  - name: "entrypoint"
+    path: /usr/local/bin/entrypoint.sh
+    shouldExist: true
+    isExecutableBy: any
+
+metadataTest:
+  entrypoint: ["/usr/local/bin/entrypoint.sh"]
+  exposedPorts: ["8080"]

@@ -1,0 +1,621 @@
+diff --git a/docs/providers/rfc2136.md b/docs/providers/rfc2136.md
+index a2777e5..c34e8d0 100644
+--- a/docs/providers/rfc2136.md
++++ b/docs/providers/rfc2136.md
+@@ -60,6 +60,23 @@ environment:
+ | `TTL` | No | `300` | Record TTL in seconds |
+ | `TIMEOUT` | No | `10` | DNS operation timeout (seconds) |
+ | `USE_TCP` | No | `false` | Force TCP transport |
++| `USE_TLS` | No | `false` | DNS over TLS for UPDATE and AXFR; port `853` unless `SERVER` names one |
++| `TLS_SERVER_NAME` | No | host of `SERVER` | Name the certificate is verified against, for a `SERVER` given as an address |
++| `TLS_CA_FILE`, `TLS_MIN_VERSION`, `TLS_SKIP_VERIFY` | No | - | The [unified TLS settings](../configuration/environment.md), applied when `USE_TLS` is set |
++
++### DNS over TLS
++
++With `USE_TLS=true` every UPDATE, query and zone transfer runs over TLS
++(RFC 7858; XFR-over-TLS per RFC 9103), offering ALPN `dot`. TSIG still signs
++each message inside the session. The certificate is verified against the host
++of `SERVER`; to dial an address and verify a name, set `TLS_SERVER_NAME`.
++
++```bash
++DNSWEAVER_INTERNAL_TYPE=rfc2136
++DNSWEAVER_INTERNAL_SERVER=10.3.0.10
++DNSWEAVER_INTERNAL_USE_TLS=true
++DNSWEAVER_INTERNAL_TLS_SERVER_NAME=dns.example.com
++```
+ 
+ ## TSIG Authentication
+ 
+diff --git a/internal/config/instance.go b/internal/config/instance.go
+index 2b0fae0..0858189 100644
+--- a/internal/config/instance.go
++++ b/internal/config/instance.go
+@@ -404,6 +404,7 @@ var providerConfigFields = []struct {
+ 	{"TSIG_SECRET", true},     // RFC 2136: TSIG secret (supports _FILE)
+ 	{"TSIG_ALGORITHM", false}, // RFC 2136: TSIG algorithm (hmac-sha256, etc.)
+ 	{"USE_TCP", false},        // RFC 2136: Force TCP transport
++	{"USE_TLS", false},        // RFC 2136: DNS over TLS (port 853 by default)
+ 	// OVH specific fields
+ 	{"APPLICATION_KEY", true},    // OVH: application key (supports _FILE)
+ 	{"APPLICATION_SECRET", true}, // OVH: application secret (supports _FILE)
+diff --git a/pkg/dnsupdate/client.go b/pkg/dnsupdate/client.go
+index aa516cd..28c6ae8 100644
+--- a/pkg/dnsupdate/client.go
++++ b/pkg/dnsupdate/client.go
+@@ -2,6 +2,7 @@ package dnsupdate
+ 
+ import (
+ 	"context"
++	"crypto/tls"
+ 	"errors"
+ 	"fmt"
+ 	"log/slog"
+@@ -14,7 +15,10 @@ import (
+ )
+ 
+ // TCP transport is required for large ownership RRsets.
+-const transportTCP = "tcp"
++const (
++	transportTCP = "tcp"
++	transportTLS = "tcp-tls"
++)
+ 
+ // Sentinel errors for RFC 2136 operations.
+ var (
+@@ -98,9 +102,13 @@ func NewClient(config *Config, opts ...ClientOption) (*Client, error) {
+ 		Timeout: config.GetTimeout(),
+ 	}
+ 
+-	if config.UseTCP {
++	switch {
++	case config.TLS != nil:
++		c.dnsClient.Net = transportTLS
++		c.dnsClient.TLSConfig = dotTLSConfig(config)
++	case config.UseTCP:
+ 		c.dnsClient.Net = transportTCP
+-	} else {
++	default:
+ 		c.dnsClient.Net = "udp"
+ 	}
+ 
+@@ -114,11 +122,27 @@ func NewClient(config *Config, opts ...ClientOption) (*Client, error) {
+ 		slog.String("zone", config.Zone),
+ 		slog.Bool("tsig", tsig != nil),
+ 		slog.Bool("tcp", config.UseTCP),
++		slog.Bool("tls", config.TLS != nil),
+ 	)
+ 
+ 	return c, nil
+ }
+ 
++// dotTLSConfig names the server by the host it dials unless told otherwise,
++// and offers ALPN "dot" as RFC 9103 asks of XFR-over-TLS clients.
++func dotTLSConfig(config *Config) *tls.Config {
++	cfg := config.TLS.Clone()
++	if cfg.ServerName == "" {
++		if host, _, err := net.SplitHostPort(config.GetServer()); err == nil {
++			cfg.ServerName = host
++		}
++	}
++	if len(cfg.NextProtos) == 0 {
++		cfg.NextProtos = []string{"dot"}
++	}
++	return cfg
++}
++
+ // Ping verifies connectivity to the DNS server by querying the SOA record.
+ func (c *Client) Ping(ctx context.Context) error {
+ 	c.mu.RLock()
+@@ -433,11 +457,21 @@ func (c *Client) Server() string {
+ 	return c.config.GetServer()
+ }
+ 
++// TLSConfig returns the DNS over TLS client configuration, or nil without TLS.
++func (c *Client) TLSConfig() *tls.Config {
++	c.mu.RLock()
++	defer c.mu.RUnlock()
++	return c.dnsClient.TLSConfig
++}
++
+ // UseTCP selects reliable transport for compact ownership RRsets and updates.
+ // It is configured before the provider begins reconciliation.
+ func (c *Client) UseTCP() {
+ 	c.mu.Lock()
+ 	defer c.mu.Unlock()
++	if c.dnsClient.Net == transportTLS {
++		return
++	}
+ 	c.dnsClient.Net = transportTCP
+ }
+ 
+@@ -451,7 +485,7 @@ func (c *Client) LastUpdate() time.Time {
+ // exchangeWithContext performs DNS exchange with context support.
+ func (c *Client) exchangeWithContext(ctx context.Context, msg *dns.Msg) (*dns.Msg, time.Duration, error) {
+ 	resp, rtt, err := c.dnsClient.ExchangeContext(ctx, msg, c.config.GetServer())
+-	if err == nil && resp != nil && resp.Truncated {
++	if err == nil && resp != nil && resp.Truncated && c.dnsClient.Net == "udp" {
+ 		tcp := *c.dnsClient
+ 		tcp.Net = transportTCP
+ 		resp, rtt, err = tcp.ExchangeContext(ctx, msg, c.config.GetServer())
+@@ -548,6 +582,7 @@ func (c *Client) ListByAXFR(ctx context.Context) ([]Record, error) {
+ 	// AXFR always uses TCP
+ 	transfer := &dns.Transfer{
+ 		TsigSecret: nil,
++		TLS:        c.dnsClient.TLSConfig,
+ 	}
+ 
+ 	// Apply TSIG if configured
+diff --git a/pkg/dnsupdate/config.go b/pkg/dnsupdate/config.go
+index 184007d..3562229 100644
+--- a/pkg/dnsupdate/config.go
++++ b/pkg/dnsupdate/config.go
+@@ -1,6 +1,7 @@
+ package dnsupdate
+ 
+ import (
++	"crypto/tls"
+ 	"fmt"
+ 	"net"
+ 	"os"
+@@ -16,6 +17,9 @@ const (
+ 	// DefaultPort is the standard DNS port.
+ 	DefaultPort = 53
+ 
++	// DefaultTLSPort is the DNS over TLS port (RFC 7858).
++	DefaultTLSPort = 853
++
+ 	// DefaultTimeout is the default timeout for DNS operations.
+ 	DefaultTimeout = 10 * time.Second
+ 
+@@ -72,6 +76,11 @@ type Config struct {
+ 	// UseTCP forces TCP transport instead of UDP.
+ 	// Required for large updates or when UDP is blocked.
+ 	UseTCP bool
++
++	// TLS, when set, carries every UPDATE, query and AXFR over DNS over TLS
++	// (RFC 7858, XFR-over-TLS per RFC 9103). TSIG still signs each message.
++	// An empty ServerName is taken from the host part of Server.
++	TLS *tls.Config
+ }
+ 
+ // Validate checks that all required configuration is present and valid.
+@@ -137,10 +146,17 @@ func (c *Config) GetServer() string {
+ 	// No port specified — append default.
+ 	// For bare IPv6 like "::1", wrap in brackets first.
+ 	if strings.Contains(c.Server, ":") {
+-		return fmt.Sprintf("[%s]:%d", c.Server, DefaultPort)
++		return fmt.Sprintf("[%s]:%d", c.Server, c.defaultPort())
+ 	}
+ 
+-	return fmt.Sprintf("%s:%d", c.Server, DefaultPort)
++	return fmt.Sprintf("%s:%d", c.Server, c.defaultPort())
++}
++
++func (c *Config) defaultPort() int {
++	if c.TLS != nil {
++		return DefaultTLSPort
++	}
++	return DefaultPort
+ }
+ 
+ // GetTimeout returns the configured timeout or the default.
+diff --git a/pkg/dnsupdate/tls_test.go b/pkg/dnsupdate/tls_test.go
+new file mode 100644
+index 0000000..66b3368
+--- /dev/null
++++ b/pkg/dnsupdate/tls_test.go
+@@ -0,0 +1,189 @@
++package dnsupdate
++
++import (
++	"context"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/tls"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"math/big"
++	"net"
++	"testing"
++	"time"
++
++	"github.com/miekg/dns"
++)
++
++const (
++	dotKey    = "dnsweaver."
++	dotSecret = "c2VjcmV0c2VjcmV0c2VjcmV0"
++	dotZone   = "example.com."
++)
++
++// serveDoT starts a DoT server for example.com. whose certificate names only
++// "localhost", signed by a CA in the returned pool. It answers UPDATE and AXFR
++// only when TSIG verifies, and reports the TLS state of every connection.
++func serveDoT(t *testing.T) (port string, roots *x509.CertPool, seen chan tls.ConnectionState) {
++	t.Helper()
++	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	caTmpl := &x509.Certificate{
++		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test CA"},
++		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
++		IsCA: true, KeyUsage: x509.KeyUsageCertSign, BasicConstraintsValid: true,
++	}
++	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
++	if err != nil {
++		t.Fatal(err)
++	}
++	caCert, _ := x509.ParseCertificate(caDER)
++	srvKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	srvDER, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
++		SerialNumber: big.NewInt(2), DNSNames: []string{"localhost"},
++		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
++		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
++	}, caCert, &srvKey.PublicKey, caKey)
++	if err != nil {
++		t.Fatal(err)
++	}
++	roots = x509.NewCertPool()
++	roots.AddCert(caCert)
++
++	seen = make(chan tls.ConnectionState, 8)
++	l, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
++		Certificates: []tls.Certificate{{Certificate: [][]byte{srvDER}, PrivateKey: srvKey}},
++		NextProtos:   []string{"dot"},
++		VerifyConnection: func(cs tls.ConnectionState) error {
++			seen <- cs
++			return nil
++		},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	mux := dns.NewServeMux()
++	mux.HandleFunc(dotZone, func(w dns.ResponseWriter, r *dns.Msg) {
++		if r.IsTsig() == nil || w.TsigStatus() != nil {
++			m := new(dns.Msg)
++			_ = w.WriteMsg(m.SetRcode(r, dns.RcodeRefused))
++			return
++		}
++		if r.Opcode == dns.OpcodeUpdate {
++			m := new(dns.Msg)
++			m.SetReply(r)
++			m.SetTsig(dotKey, dns.HmacSHA256, 300, time.Now().Unix())
++			_ = w.WriteMsg(m)
++			return
++		}
++		soa, _ := dns.NewRR("example.com. 300 IN SOA ns.example.com. hostmaster.example.com. 1 3600 600 86400 300")
++		a, _ := dns.NewRR("app.example.com. 300 IN A 10.0.0.6")
++		ch := make(chan *dns.Envelope, 1)
++		ch <- &dns.Envelope{RR: []dns.RR{soa, a, soa}}
++		close(ch)
++		_ = new(dns.Transfer).Out(w, r, ch)
++	})
++	srv := &dns.Server{
++		Listener: l, Net: "tcp-tls", Handler: mux,
++		TsigSecret: map[string]string{dotKey: dotSecret},
++		// The default accept func answers anything but QUERY/NOTIFY with NOTIMP.
++		MsgAcceptFunc: func(dns.Header) dns.MsgAcceptAction { return dns.MsgAccept },
++	}
++	go func() { _ = srv.ActivateAndServe() }()
++	t.Cleanup(func() { _ = srv.Shutdown() })
++	_, port, _ = net.SplitHostPort(l.Addr().String())
++	return port, roots, seen
++}
++
++func dotClient(t *testing.T, server string, roots *x509.CertPool) *Client {
++	t.Helper()
++	c, err := NewClient(&Config{
++		Server:        server,
++		Zone:          dotZone,
++		TSIGKeyName:   dotKey,
++		TSIGSecret:    dotSecret,
++		TSIGAlgorithm: AlgNameSHA256,
++		Timeout:       3 * time.Second,
++		TLS:           &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	return c
++}
++
++func TestClient_DoT_UpdateAndAXFR(t *testing.T) {
++	port, roots, seen := serveDoT(t)
++	c := dotClient(t, net.JoinHostPort("localhost", port), roots)
++	ctx := context.Background()
++
++	if err := c.Create(ctx, NewARecord("app.example.com", "10.0.0.6", 300)); err != nil {
++		t.Fatalf("UPDATE over TLS: %v", err)
++	}
++	records, err := c.ListByAXFR(ctx)
++	if err != nil {
++		t.Fatalf("AXFR over TLS: %v", err)
++	}
++	if len(records) != 1 || records[0].RData != "10.0.0.6" {
++		t.Fatalf("AXFR over TLS returned %+v", records)
++	}
++	for i := 0; i < 2; i++ {
++		cs := <-seen
++		if cs.NegotiatedProtocol != "dot" || cs.ServerName != "localhost" {
++			t.Fatalf("connection %d: alpn=%q sni=%q", i, cs.NegotiatedProtocol, cs.ServerName)
++		}
++	}
++}
++
++// The server name is the host as written, so an address the certificate does
++// not name must fail verification rather than silently connect.
++func TestClient_DoT_RejectsWrongName(t *testing.T) {
++	port, roots, _ := serveDoT(t)
++	c := dotClient(t, net.JoinHostPort("127.0.0.1", port), roots)
++	ctx := context.Background()
++
++	if err := c.Create(ctx, NewARecord("app.example.com", "10.0.0.6", 300)); err == nil {
++		t.Fatal("UPDATE to an address the certificate does not name must fail")
++	}
++	if _, err := c.ListByAXFR(ctx); err == nil {
++		t.Fatal("AXFR to an address the certificate does not name must fail")
++	}
++}
++
++// An explicit ServerName lets the client dial an address and verify a name.
++func TestClient_DoT_ServerNameOverride(t *testing.T) {
++	port, roots, seen := serveDoT(t)
++	c, err := NewClient(&Config{
++		Server:        net.JoinHostPort("127.0.0.1", port),
++		Zone:          dotZone,
++		TSIGKeyName:   dotKey,
++		TSIGSecret:    dotSecret,
++		TSIGAlgorithm: AlgNameSHA256,
++		Timeout:       3 * time.Second,
++		TLS:           &tls.Config{RootCAs: roots, ServerName: "localhost", MinVersion: tls.VersionTLS12},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := c.Create(context.Background(), NewARecord("app.example.com", "10.0.0.6", 300)); err != nil {
++		t.Fatalf("UPDATE with ServerName override: %v", err)
++	}
++	if cs := <-seen; cs.ServerName != "localhost" {
++		t.Fatalf("sni=%q", cs.ServerName)
++	}
++}
++
++func TestClient_DoT_StaysOnTLS(t *testing.T) {
++	c, err := NewClient(&Config{Server: "ns1.example.com", Zone: dotZone, TLS: &tls.Config{}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	c.UseTCP()
++	if c.dnsClient.Net != transportTLS {
++		t.Fatalf("UseTCP downgraded DNS over TLS to %q", c.dnsClient.Net)
++	}
++	if got := c.Server(); got != "ns1.example.com:853" {
++		t.Fatalf("default DoT server = %q, want port 853", got)
++	}
++}
+diff --git a/providers/rfc2136/config.go b/providers/rfc2136/config.go
+index b99808a..22353bb 100644
+--- a/providers/rfc2136/config.go
++++ b/providers/rfc2136/config.go
+@@ -1,6 +1,7 @@
+ package rfc2136
+ 
+ import (
++	"crypto/tls"
+ 	"fmt"
+ 	"os"
+ 	"strconv"
+@@ -48,6 +49,13 @@ type Config struct {
+ 	// Required for large updates or when UDP is blocked.
+ 	UseTCP bool
+ 
++	// UseTLS carries every message over DNS over TLS; the port defaults to
++	// 853. Certificate settings come from the instance's TLS_* variables.
++	UseTLS bool
++
++	// TLS is the client TLS configuration built from TLS_* when UseTLS is set.
++	TLS *tls.Config
++
+ 	// TTL is the default TTL for records (default: 300).
+ 	TTL int
+ }
+@@ -104,6 +112,7 @@ func (c *Config) ToDNSUpdateConfig() *dnsupdate.Config {
+ 		TSIGAlgorithm: c.TSIGAlgorithm,
+ 		Timeout:       time.Duration(c.Timeout) * time.Second,
+ 		UseTCP:        c.UseTCP,
++		TLS:           c.TLS,
+ 	}
+ }
+ 
+@@ -121,6 +130,7 @@ func (c *Config) ToDNSUpdateConfig() *dnsupdate.Config {
+ //   - TSIG_ALGORITHM: TSIG algorithm (default: hmac-sha256)
+ //   - TIMEOUT: Timeout in seconds (default: 10)
+ //   - USE_TCP: Force TCP transport (default: false)
++//   - USE_TLS: DNS over TLS, port 853 unless SERVER names one (default: false)
+ //   - TTL: Default TTL for records (default: 300)
+ func LoadConfig(instanceName string) (*Config, error) {
+ 	prefix := envPrefix(instanceName)
+@@ -149,6 +159,10 @@ func LoadConfig(instanceName string) (*Config, error) {
+ 		config.UseTCP = strings.EqualFold(tcpStr, "true") || tcpStr == "1"
+ 	}
+ 
++	if tlsStr := getEnv(prefix + "USE_TLS"); tlsStr != "" {
++		config.UseTLS = strings.EqualFold(tlsStr, "true") || tlsStr == "1"
++	}
++
+ 	// Parse TTL
+ 	if ttlStr := getEnv(prefix + "TTL"); ttlStr != "" {
+ 		ttl, err := strconv.Atoi(ttlStr)
+@@ -170,7 +184,7 @@ func LoadConfig(instanceName string) (*Config, error) {
+ // configuration that was already parsed from environment variables.
+ //
+ // Required keys: SERVER, ZONE
+-// Optional keys: TSIG_KEY_NAME, TSIG_SECRET, TSIG_ALGORITHM, TIMEOUT, USE_TCP, TTL
++// Optional keys: TSIG_KEY_NAME, TSIG_SECRET, TSIG_ALGORITHM, TIMEOUT, USE_TCP, USE_TLS, TTL
+ func LoadConfigFromMap(instanceName string, configMap map[string]string) (*Config, error) {
+ 	config := &Config{
+ 		Server:        configMap["SERVER"],
+@@ -196,6 +210,10 @@ func LoadConfigFromMap(instanceName string, configMap map[string]string) (*Confi
+ 		config.UseTCP = strings.EqualFold(tcpStr, "true") || tcpStr == "1"
+ 	}
+ 
++	if tlsStr, ok := configMap["USE_TLS"]; ok && tlsStr != "" {
++		config.UseTLS = strings.EqualFold(tlsStr, "true") || tlsStr == "1"
++	}
++
+ 	// Parse TTL
+ 	if ttlStr, ok := configMap["TTL"]; ok && ttlStr != "" {
+ 		ttl, err := strconv.Atoi(ttlStr)
+diff --git a/providers/rfc2136/doc.go b/providers/rfc2136/doc.go
+index 62b8b46..a03b2e7 100644
+--- a/providers/rfc2136/doc.go
++++ b/providers/rfc2136/doc.go
+@@ -37,6 +37,7 @@
+ //	DNSWEAVER_BIND_TTL=300
+ //	DNSWEAVER_BIND_TIMEOUT=10
+ //	DNSWEAVER_BIND_USE_TCP=false
++//	DNSWEAVER_BIND_USE_TLS=false  # DNS over TLS, port 853; TLS_* settings apply
+ //
+ // # Usage
+ //
+diff --git a/providers/rfc2136/factory.go b/providers/rfc2136/factory.go
+index 05204b4..aa97903 100644
+--- a/providers/rfc2136/factory.go
++++ b/providers/rfc2136/factory.go
+@@ -1,9 +1,12 @@
+ package rfc2136
+ 
+ import (
++	"crypto/tls"
++	"fmt"
+ 	"log/slog"
+ 
+ 	"github.com/maxfield-allison/dnsweaver/pkg/dnsupdate"
++	"github.com/maxfield-allison/dnsweaver/pkg/httputil"
+ 	"github.com/maxfield-allison/dnsweaver/pkg/provider"
+ )
+ 
+@@ -23,6 +26,18 @@ func Factory() provider.Factory {
+ 			logger = slog.Default()
+ 		}
+ 
++		if providerCfg.UseTLS {
++			tlsCfg, err := dotTLSConfig(cfg.HTTP.TLS)
++			if err != nil {
++				return nil, fmt.Errorf("configuration for %s: %w", cfg.Name, err)
++			}
++			if tlsCfg.InsecureSkipVerify {
++				logger.Warn("RFC 2136 DNS over TLS certificate verification is disabled",
++					slog.String("name", cfg.Name))
++			}
++			providerCfg.TLS = tlsCfg
++		}
++
+ 		// Create the dnsupdate client
+ 		client, err := dnsupdate.NewClient(providerCfg.ToDNSUpdateConfig(), dnsupdate.WithLogger(logger))
+ 		if err != nil {
+@@ -49,9 +64,26 @@ func Factory() provider.Factory {
+ 			slog.String("zone", providerCfg.Zone),
+ 			slog.Bool("tsig", providerCfg.TSIGKeyName != ""),
+ 			slog.Bool("tcp", providerCfg.UseTCP),
++			slog.Bool("tls", providerCfg.UseTLS),
+ 			slog.Bool("catalog_enabled", true),
+ 		)
+ 
+ 		return p, nil
+ 	}
+ }
++
++// dotTLSConfig builds the DNS over TLS client configuration from the
++// instance's unified TLS_* settings. With none set it is the system roots and
++// the TLS 1.2 floor every other provider gets.
++func dotTLSConfig(settings *httputil.TLSConfig) (*tls.Config, error) {
++	if settings != nil {
++		built, err := settings.Build()
++		if err != nil {
++			return nil, err
++		}
++		if built != nil {
++			return built, nil
++		}
++	}
++	return &tls.Config{MinVersion: httputil.DefaultTLSMinVersion}, nil
++}
+diff --git a/providers/rfc2136/tls_test.go b/providers/rfc2136/tls_test.go
+new file mode 100644
+index 0000000..8c5c413
+--- /dev/null
++++ b/providers/rfc2136/tls_test.go
+@@ -0,0 +1,71 @@
++package rfc2136
++
++import (
++	"crypto/tls"
++	"testing"
++
++	"github.com/maxfield-allison/dnsweaver/pkg/httputil"
++	"github.com/maxfield-allison/dnsweaver/pkg/provider"
++)
++
++func TestLoadConfigFromMap_UseTLS(t *testing.T) {
++	cfg, err := LoadConfigFromMap("internal", map[string]string{
++		"SERVER":  "dns.example.com",
++		"ZONE":    "example.com.",
++		"USE_TLS": "true",
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !cfg.UseTLS {
++		t.Fatal("USE_TLS=true not parsed")
++	}
++}
++
++func TestFactory_UseTLS(t *testing.T) {
++	tests := []struct {
++		name       string
++		settings   *httputil.TLSConfig
++		minVersion uint16
++		serverName string
++	}{
++		{name: "no TLS_* settings", minVersion: httputil.DefaultTLSMinVersion},
++		{
++			name:       "TLS_* settings apply",
++			settings:   &httputil.TLSConfig{ServerName: "dns-msk.example.com", MinVersion: tls.VersionTLS13},
++			minVersion: tls.VersionTLS13,
++			serverName: "dns-msk.example.com",
++		},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			p, err := Factory()(provider.FactoryConfig{
++				Name: "internal",
++				ProviderConfig: map[string]string{
++					"SERVER":  "10.3.0.10",
++					"ZONE":    "example.com.",
++					"USE_TLS": "true",
++				},
++				HTTP: provider.HTTPConfig{TLS: tt.settings},
++			})
++			if err != nil {
++				t.Fatal(err)
++			}
++			rp := p.(*Provider)
++			if got := rp.client.Server(); got != "10.3.0.10:853" {
++				t.Fatalf("server = %q, want the DoT port", got)
++			}
++			cfg := rp.client.TLSConfig()
++			if cfg == nil || cfg.MinVersion != tt.minVersion {
++				t.Fatalf("tls config = %+v, want MinVersion %x", cfg, tt.minVersion)
++			}
++			want := tt.serverName
++			if want == "" {
++				want = "10.3.0.10"
++			}
++			if cfg.ServerName != want {
++				t.Fatalf("server name = %q, want %q", cfg.ServerName, want)
++			}
++		})
++	}
++}

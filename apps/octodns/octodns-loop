@@ -1,0 +1,22 @@
+#!/bin/sh
+# octodns-sync every OCTODNS_INTERVAL seconds (0: once). With KRB5_PRINCIPAL
+# and KRB5_PASSWORD_FILE it takes a fresh TGT before each run; a client keytab
+# in KRB5_CLIENT_KTNAME needs no kinit at all.
+set -u
+interval="${OCTODNS_INTERVAL:-60}"
+
+run() {
+  if [ -n "${KRB5_PRINCIPAL:-}" ] && [ -n "${KRB5_PASSWORD_FILE:-}" ]; then
+    kinit "$KRB5_PRINCIPAL" < "$KRB5_PASSWORD_FILE" > /dev/null || return 1
+  fi
+  octodns-sync "$@"
+}
+
+if [ "$interval" = 0 ]; then
+  run "$@"
+  exit $?
+fi
+while :; do
+  run "$@" || echo "octodns-loop: run failed, next in ${interval}s" >&2
+  sleep "$interval"
+done

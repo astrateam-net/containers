@@ -1,0 +1,29 @@
+---
+schemaVersion: "2.0.0"
+
+commandTests:
+  - name: "octodns-sync is available"
+    command: "octodns-sync"
+    args: ["--version"]
+    expectedOutput: ["\\d+\\.\\d+\\.\\d+"]
+
+  - name: "our classes import"
+    command: "python"
+    args: ["-c", "import astra_octodns, gssapi; print(astra_octodns.TlsAxfrSource, astra_octodns.AdProvider)"]
+    expectedOutput: ["TlsAxfrSource", "AdProvider"]
+
+  - name: "kinit for password logins"
+    command: "which"
+    args: ["kinit"]
+    expectedOutput: ["/usr/bin/kinit"]
+
+  - name: "test tooling is not shipped"
+    command: "python"
+    args: ["-c", "import pytest"]
+    exitCode: 1
+
+metadataTest:
+  entrypoint: ["/usr/bin/tini", "--", "/usr/local/bin/octodns-loop"]
+  cmd: ["--config-file=/config/octodns.yaml", "--doit"]
+  user: "octodns"
+  workdir: "/config"
