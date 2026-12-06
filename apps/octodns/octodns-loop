@@ -1,14 +1,36 @@
 #!/bin/sh
-# octodns-sync every OCTODNS_INTERVAL seconds (0: once). With KRB5_PRINCIPAL
-# and KRB5_PASSWORD_FILE it takes a fresh TGT before each run; a client keytab
-# in KRB5_CLIENT_KTNAME needs no kinit at all.
+# octodns-sync every OCTODNS_INTERVAL seconds (0: once).
+#
+# <VAR>_FILE exports <VAR> from that file, so a Docker secret can feed octoDNS's
+# env/<VAR> references. Kerberos, before each run: KRB5_KEYTAB_BASE64_FILE (a
+# base64 keytab) or KRB5_PASSWORD_FILE, for KRB5_PRINCIPAL. A plain keytab in
+# KRB5_CLIENT_KTNAME needs neither.
 set -u
 interval="${OCTODNS_INTERVAL:-60}"
 
-run() {
-  if [ -n "${KRB5_PRINCIPAL:-}" ] && [ -n "${KRB5_PASSWORD_FILE:-}" ]; then
-    kinit "$KRB5_PRINCIPAL" < "$KRB5_PASSWORD_FILE" > /dev/null || return 1
+for name in $(env | sed -n 's/^\([A-Z0-9_]*\)_FILE=.*/\1/p'); do
+  eval "file=\${${name}_FILE}"
+  value="$(cat "$file")" || exit 1
+  export "$name=$value"
+done
+
+if [ -n "${KRB5_KEYTAB_BASE64:-}" ]; then
+  keytab=/tmp/krb5.keytab
+  (umask 077 && printf '%s' "$KRB5_KEYTAB_BASE64" | base64 -d > "$keytab") || exit 1
+  unset KRB5_KEYTAB_BASE64
+fi
+
+login() {
+  [ -n "${KRB5_PRINCIPAL:-}" ] || return 0
+  if [ -n "${keytab:-}" ]; then
+    kinit -k -t "$keytab" "$KRB5_PRINCIPAL"
+  elif [ -n "${KRB5_PASSWORD:-}" ]; then
+    printf '%s\n' "$KRB5_PASSWORD" | kinit "$KRB5_PRINCIPAL" > /dev/null
   fi
+}
+
+run() {
+  login || return 1
   octodns-sync "$@"
 }
 

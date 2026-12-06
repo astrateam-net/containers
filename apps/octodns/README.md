@@ -67,7 +67,13 @@ re-reads the zone. A marker left without its record is reused on the next create
 
 The entrypoint `octodns-loop` runs `octodns-sync` with the given arguments every
 `OCTODNS_INTERVAL` seconds (default `60`; `0` runs once and exits with its status). The default
-command is `--config-file=/config/octodns.yaml --doit`.
+command is `--config-file=/config/octodns.yaml --doit`; without `--doit` it only logs the plan.
+
+- `<VAR>_FILE` exports `<VAR>` from that file, so a Docker secret feeds an `env/<VAR>` reference
+  in the config (`TSIG_SECRET_FILE=/run/secrets/…` → `key_secret: env/TSIG_SECRET`).
+- Kerberos for `AdProvider`, refreshed before each run for `KRB5_PRINCIPAL`: a base64 keytab in
+  `KRB5_KEYTAB_BASE64_FILE` (decoded to a private file once), or `KRB5_PASSWORD_FILE`. A plain
+  keytab in `KRB5_CLIENT_KTNAME` needs neither.
 
 Technitium to AD:
 
