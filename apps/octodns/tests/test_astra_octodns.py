@@ -316,6 +316,9 @@ def test_ad_provider_guards_every_change(provider, fake_gssapi, monkeypatch):
     provider.apply(plan)
 
     assert fake_gssapi[0].name == 'DNS@dc01.example.com'
+    # the TKEY key name is one bare label, never under the DC's name
+    tkey_names = {m.keyname for _, m in dc.updates}
+    assert all(len(name.labels) == 2 for name in tkey_names)  # label + root
     sent = {}
     for _, message in dc.updates:
         prereq, changes = _sections(message)

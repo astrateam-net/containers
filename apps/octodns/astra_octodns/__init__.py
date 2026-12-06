@@ -338,7 +338,10 @@ class AdProvider(Rfc2136Provider):
             name=gssapi.Name(f'DNS@{host}', gssapi.NameType.hostbased_service),
             usage='initiate',
         )
-        keyname = dns.name.from_text(f'{uuid.uuid4()}.{host}')
+        # A bare label. With the DC's name appended (uuid.<dc>, as
+        # community.general.nsupdate does) AD completes TKEY but then treats
+        # every UPDATE as unsigned: REFUSED, our own MAC echoed back.
+        keyname = dns.name.from_text(str(uuid.uuid4()))
         keyring = dns.tsig.GSSTSigAdapter(
             {keyname: dns.tsig.Key(keyname, ctx, dns.tsig.GSS_TSIG)}
         )
