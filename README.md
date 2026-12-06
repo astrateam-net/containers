@@ -16,6 +16,7 @@ Images are built for `linux/amd64` and `linux/arm64`, versioned with semver tags
 | [ci-ansible](apps/ci-ansible/) | `ghcr.io/astrateam-net/ci-ansible` | `1.2.0` |
 | [ci-opentofu](apps/ci-opentofu/) | `ghcr.io/astrateam-net/ci-opentofu` | `1.13.11` |
 | [cnpg-pg-cron](apps/cnpg-pg-cron/) | `ghcr.io/astrateam-net/cnpg-pg-cron` | `1.6.8` |
+| [dnsweaver](apps/dnsweaver/) | `ghcr.io/astrateam-net/dnsweaver` | `3.6.1` |
 | [gerbil-traefik-s6](apps/gerbil-traefik-s6/) | `ghcr.io/astrateam-net/gerbil-traefik-s6` | `1.6.0` |
 | [gh-actions-runner](apps/gh-actions-runner/) | `ghcr.io/astrateam-net/gh-actions-runner` | `0.3.0` |
 | [gotenberg](apps/gotenberg/) | `ghcr.io/astrateam-net/gotenberg` | `8.40.0` |
@@ -29,6 +30,7 @@ Images are built for `linux/amd64` and `linux/arm64`, versioned with semver tags
 | [netbox](apps/netbox/) | `ghcr.io/astrateam-net/netbox` | `4.7.6` |
 | [newt-swarm](apps/newt-swarm/) | `ghcr.io/astrateam-net/newt-swarm` | `1.20.1` |
 | [obsync](apps/obsync/) | `ghcr.io/astrateam-net/obsync` | `3.5.3` |
+| [octodns](apps/octodns/) | `ghcr.io/astrateam-net/octodns` | `1.22.0` |
 | [orb-agent](apps/orb-agent/) | `ghcr.io/astrateam-net/orb-agent` | `2.17.0` |
 | [postgres-pgbackrest](apps/postgres-pgbackrest/) | `ghcr.io/astrateam-net/postgres-pgbackrest` | `17.8.0` |
 | [postiz](apps/postiz/) | `ghcr.io/astrateam-net/postiz` | `v2.26.1` |
