@@ -1,0 +1,103 @@
+diff --git a/pkg/dnsupdate/catalog.go b/pkg/dnsupdate/catalog.go
+index 9024150..b4ac8f8 100644
+--- a/pkg/dnsupdate/catalog.go
++++ b/pkg/dnsupdate/catalog.go
+@@ -109,22 +109,25 @@ func (c *Catalog) loadLocked(ctx context.Context) error {
+ 			return fmt.Errorf("querying catalog chunk %d: %w", chunkIndex, err)
+ 		}
+ 
+-		// Empty result means no more chunks (NXDOMAIN or no records)
+-		if len(records) == 0 {
+-			break
+-		}
+-
+-		// Parse hostnames from TXT record
++		// A chunk is a TXT record owned by the chunk name itself. Anything else
++		// ends the catalog: NXDOMAIN, NODATA, or a wildcard above the chunk
++		// (*.zone CNAME ...) answering a name that was never written — without
++		// this the loop counts chunks forever.
+ 		// TXT records may have multiple strings, and we may get multiple TXT records
+ 		var chunkHostnames []string
++		found := false
+ 		for _, r := range records {
+-			if r.Type == dns.TypeTXT {
++			if r.Type == dns.TypeTXT && normalizeHostname(r.Name) == normalizeHostname(name) {
++				found = true
+ 				// RData contains the TXT strings joined by space
+ 				// We need to parse individual hostnames
+ 				hostnames := parseTXTHostnames(r.RData)
+ 				chunkHostnames = append(chunkHostnames, hostnames...)
+ 			}
+ 		}
++		if !found {
++			break
++		}
+ 
+ 		// Store chunk and build index
+ 		c.chunks = append(c.chunks, chunkHostnames)
+diff --git a/pkg/dnsupdate/catalog_wildcard_test.go b/pkg/dnsupdate/catalog_wildcard_test.go
+new file mode 100644
+index 0000000..05ecc06
+--- /dev/null
++++ b/pkg/dnsupdate/catalog_wildcard_test.go
+@@ -0,0 +1,60 @@
++package dnsupdate
++
++import (
++	"context"
++	"net"
++	"testing"
++	"time"
++
++	"github.com/miekg/dns"
++)
++
++// serveWildcardZone answers like a zone with "*.example.com. CNAME proxy": the
++// first catalog chunk is a real TXT, every other name gets the wildcard's CNAME.
++func serveWildcardZone(t *testing.T) string {
++	t.Helper()
++	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	mux := dns.NewServeMux()
++	mux.HandleFunc("example.com.", func(w dns.ResponseWriter, r *dns.Msg) {
++		m := new(dns.Msg)
++		m.SetReply(r)
++		q := r.Question[0]
++		if q.Name == CatalogPrefix+"0.example.com." && q.Qtype == dns.TypeTXT {
++			rr, _ := dns.NewRR(q.Name + ` 300 IN TXT "app.example.com"`)
++			m.Answer = append(m.Answer, rr)
++		} else {
++			rr, _ := dns.NewRR(q.Name + " 300 IN CNAME proxy.example.net.")
++			m.Answer = append(m.Answer, rr)
++		}
++		_ = w.WriteMsg(m)
++	})
++	srv := &dns.Server{PacketConn: pc, Handler: mux}
++	go func() { _ = srv.ActivateAndServe() }()
++	t.Cleanup(func() { _ = srv.Shutdown() })
++	return pc.LocalAddr().String()
++}
++
++// A wildcard above the zone must not be read as an endless run of catalog chunks.
++func TestCatalog_Load_StopsAtWildcardCNAME(t *testing.T) {
++	c, err := NewClient(&Config{Server: serveWildcardZone(t), Zone: "example.com.", Timeout: 2 * time.Second})
++	if err != nil {
++		t.Fatal(err)
++	}
++	cat := NewCatalog(c, "example.com.", nil)
++
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	if err := cat.Load(ctx); err != nil {
++		t.Fatalf("Load: %v", err)
++	}
++	if got := cat.Stats(); got.ChunkCount != 1 {
++		t.Fatalf("chunks = %d, want 1 (the wildcard answer is not a chunk)", got.ChunkCount)
++	}
++	hosts, err := cat.Hostnames(ctx)
++	if err != nil || len(hosts) != 1 || hosts[0] != "app.example.com" {
++		t.Fatalf("hostnames = %v, %v", hosts, err)
++	}
++}
