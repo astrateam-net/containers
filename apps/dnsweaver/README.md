@@ -8,6 +8,7 @@ built from source at the upstream tag plus [`patches/`](patches/).
 | Patch | What |
 |---|---|
 | `0001-rfc2136-dns-over-tls` | `USE_TLS` on the `rfc2136` provider: UPDATE, queries and AXFR over DNS over TLS. |
+| `0002-rfc2136-catalog-wildcard` | The hostname catalog stops at the first chunk with no TXT of its own, so a zone wildcard cannot loop it. |
 
 ### `0001-rfc2136-dns-over-tls`
 
@@ -40,3 +41,15 @@ DNSWEAVER_TECH_MSK_TSIG_SECRET_FILE=/run/secrets/tsig
 
 The build runs the patched packages' tests, including UPDATE and AXFR against an in-process DoT
 server, before compiling.
+
+### `0002-rfc2136-catalog-wildcard`
+
+The `rfc2136` provider keeps its hostnames in TXT chunks `_dnsweaver-catalog-N.<zone>` and loads
+them at start, `N` upward, until a query comes back empty. In a zone with a wildcard above them
+(`*.sslk.cc CNAME …`) no query comes back empty: each chunk name gets the wildcard's CNAME, the
+loop counts on without end, the health server never starts and the healthcheck kills the
+container. Upstream v3.6.1 and `main` still break only on an empty answer.
+
+A chunk now counts only when the answer holds a TXT owned by the chunk name itself; anything else
+ends the catalog. `TestCatalog_Load_StopsAtWildcardCNAME` serves such a zone in-process: without
+the patch the load reaches chunk ~46 000 and times out, with it one chunk loads.
