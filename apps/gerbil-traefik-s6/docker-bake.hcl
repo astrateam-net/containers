@@ -10,7 +10,7 @@ variable "VERSION" {
 # stack pins in its own compose.
 variable "TRAEFIK_VERSION" {
   // renovate: datasource=docker depName=traefik
-  default = "v3.7.20"
+  default = "v3.7.21"
 }
 
 variable "S6_OVERLAY_VERSION" {
@@ -25,7 +25,7 @@ variable "BADGER_VERSION" {
 
 variable "CROWDSEC_PLUGIN_VERSION" {
   // renovate: datasource=github-tags depName=maxlerebourg/crowdsec-bouncer-traefik-plugin
-  default = "v1.8.2"
+  default = "v1.8.3"
 }
 
 variable "SOURCE" {
