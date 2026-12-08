@@ -18,4 +18,5 @@ __pycache__/
 
 # Local-only mise workbench (decompilation toolchain — see mise.local.toml)
 mise.local.toml
+mise.local.lock
 mise.lock
