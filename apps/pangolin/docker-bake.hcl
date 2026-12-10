@@ -2,7 +2,7 @@ target "docker-metadata-action" {}
 
 variable "VERSION" {
   // renovate: datasource=docker depName=fosrl/pangolin extractVersion=^ee-postgresql-(?<version>\d+\.\d+\.\d+)$
-  default = "1.28.0"
+  default = "1.28.3"
 }
 
 variable "SOURCE" {
