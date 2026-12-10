@@ -1,0 +1,7 @@
+schemaVersion: "2.0.0"
+
+commandTests:
+  - name: wildcard exit-node patch applied
+    command: grep
+    args: ["-c", "async function resolveExitNodesExact(hostname, publicKey) {", "/app/dist/server.mjs"]
+    expectedOutput: ["^1$"]
