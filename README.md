@@ -32,6 +32,7 @@ Images are built for `linux/amd64` and `linux/arm64`, versioned with semver tags
 | [obsync](apps/obsync/) | `ghcr.io/astrateam-net/obsync` | `3.5.3` |
 | [octodns](apps/octodns/) | `ghcr.io/astrateam-net/octodns` | `1.22.0` |
 | [orb-agent](apps/orb-agent/) | `ghcr.io/astrateam-net/orb-agent` | `2.17.0` |
+| [pangolin](apps/pangolin/) | `ghcr.io/astrateam-net/pangolin` | `1.28.0` |
 | [postgres-pgbackrest](apps/postgres-pgbackrest/) | `ghcr.io/astrateam-net/postgres-pgbackrest` | `17.8.0` |
 | [postiz](apps/postiz/) | `ghcr.io/astrateam-net/postiz` | `v2.26.1` |
 | [vlmcsd](apps/vlmcsd/) | `ghcr.io/astrateam-net/vlmcsd` | `svn1113` |
