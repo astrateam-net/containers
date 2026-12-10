@@ -1,0 +1,17 @@
+diff --git a/proxy/proxy.go b/proxy/proxy.go
+index e661a71..abbdd9b 100644
+--- a/proxy/proxy.go
++++ b/proxy/proxy.go
+@@ -777,6 +777,12 @@ func (p *SNIProxy) getRoute(hostname, clientAddr string) (*RouteRecord, error) {
+ 	// Fast path: check if hostname is in localSNIs
+ 	p.localSNIsLock.RLock()
+ 	_, isLocal := p.localSNIs[hostname]
++	if !isLocal {
++		// Wildcard resources arrive as "*.parent" and match one label, like Traefik's HostRegexp.
++		if dot := strings.IndexByte(hostname, '.'); dot > 0 {
++			_, isLocal = p.localSNIs["*"+hostname[dot:]]
++		}
++	}
+ 	p.localSNIsLock.RUnlock()
+ 	if isLocal {
+ 		metrics.RecordProxyRouteLookup("local")

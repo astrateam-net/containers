@@ -13,6 +13,12 @@ variable "TRAEFIK_VERSION" {
   default = "v3.7.21"
 }
 
+# Go toolchain for the patched Gerbil build; matches the `go` line of Gerbil's go.mod.
+variable "GO_VERSION" {
+  // renovate: datasource=docker depName=golang
+  default = "1.26.9"
+}
+
 variable "S6_OVERLAY_VERSION" {
   // renovate: datasource=github-releases depName=just-containers/s6-overlay versioning=loose extractVersion=^v(?<version>.+)$
   default = "3.2.3.2"
@@ -41,6 +47,7 @@ target "image" {
   args = {
     VERSION                 = "${VERSION}"
     TRAEFIK_VERSION         = "${TRAEFIK_VERSION}"
+    GO_VERSION              = "${GO_VERSION}"
     S6_OVERLAY_VERSION      = "${S6_OVERLAY_VERSION}"
     BADGER_VERSION          = "${BADGER_VERSION}"
     CROWDSEC_PLUGIN_VERSION = "${CROWDSEC_PLUGIN_VERSION}"

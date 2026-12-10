@@ -5,10 +5,21 @@ and [Traefik](https://github.com/traefik/traefik) in a single
 [s6-overlay](https://github.com/just-containers/s6-overlay)-supervised image, so
 the two processes share one network namespace.
 
-This is a packaging image, not a fork: both programs are the stock upstream
-binaries (Gerbil's own image as the base, Traefik's binary lifted from the
-official image). Nothing about their behaviour is patched — only how they are
-co-located.
+Traefik is the stock upstream binary. Gerbil is rebuilt from its release tag
+with [`patches/`](patches/) applied, on top of Gerbil's own image as the base.
+
+## Patches
+
+| Patch | What |
+|---|---|
+| `0001-local-snis-wildcard` | The local-SNI fast path also matches `*.<parent>`, the form Pangolin pushes for wildcard resources. |
+
+Pangolin sends each node's Gerbil the hosts its Traefik serves
+(`/update-local-snis`), wildcard routers as `*.parent`. Upstream compares only
+exact names, so `x.parent` misses and Gerbil asks Pangolin for another node. With
+the patched Pangolin (`apps/pangolin`) resolving wildcards, a wildcard resource
+with sites on several nodes then bounces between them and TLS never completes.
+Upstream: [fosrl/pangolin#4305](https://github.com/fosrl/pangolin/issues/4305).
 
 ## Why this exists
 
@@ -109,12 +120,15 @@ The full merged service block is under [Deploy](#deploy).
 
 ## Build
 
-Two-stage [`Dockerfile`](Dockerfile):
+Three-stage [`Dockerfile`](Dockerfile):
 
 1. `FROM traefik:${TRAEFIK_VERSION}` — source of the static, CGO-free Traefik
    binary.
-2. `FROM ghcr.io/fosrl/gerbil:${VERSION}` (Alpine, already ships
-   `iptables`/`iproute2`) — the runtime. Copies in the Traefik binary, installs
+2. `FROM golang:${GO_VERSION}-alpine` — Gerbil at tag `${VERSION}` plus
+   `patches/`, built as upstream builds it. A bump fails if a patch no longer
+   applies.
+3. `FROM ghcr.io/fosrl/gerbil:${VERSION}` (Alpine, already ships
+   `iptables`/`iproute2`) — the runtime. Copies in both binaries, installs
    s6-overlay (arch-mapped from `TARGETARCH` for amd64/arm64), lays down
    `rootfs/`.
 
@@ -126,6 +140,7 @@ No Node runtime — Pangolin is external.
 |---|---|---|
 | `VERSION` | Gerbil (also the image tag) | `docker` → `ghcr.io/fosrl/gerbil` |
 | `TRAEFIK_VERSION` | Traefik binary | `docker` → `traefik` |
+| `GO_VERSION` | Go toolchain for the Gerbil build | `docker` → `golang` |
 | `S6_OVERLAY_VERSION` | s6-overlay | `github-releases` → `just-containers/s6-overlay` |
 | `BADGER_VERSION` | Pangolin's Badger plugin | `github-tags` → `fosrl/badger` |
 | `CROWDSEC_PLUGIN_VERSION` | CrowdSec bouncer plugin | `github-tags` → `maxlerebourg/crowdsec-bouncer-traefik-plugin` |
