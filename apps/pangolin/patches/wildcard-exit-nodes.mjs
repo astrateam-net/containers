@@ -15,19 +15,29 @@ if (!db || !resources || !body.includes(`${resources}.fullDomain, hostname`)) {
   throw new Error("resolveExitNodes no longer matches the exact-fullDomain query this patch wraps");
 }
 
+for (const column of ["wildcard", "matchBaseDomain"]) {
+  if (!src.includes(`${column}: boolean("${column}")`)) {
+    throw new Error(`resources.${column} column not found in the bundle`);
+  }
+}
+
 const wrapper = `async function resolveExitNodes(hostname, publicKey) {
   const { inArray } = await import("drizzle-orm");
-  const labels = hostname.split(".");
-  const candidates = [hostname];
-  for (let i = 1; i < labels.length - 1; i++) {
-    candidates.push("*." + labels.slice(i).join("."));
-  }
+  const parent = "*." + hostname.split(".").slice(1).join(".");
+  const base = "*." + hostname;
   const rows = await ${db}
-    .select({ fullDomain: ${resources}.fullDomain })
+    .select({
+      fullDomain: ${resources}.fullDomain,
+      wildcard: ${resources}.wildcard,
+      matchBaseDomain: ${resources}.matchBaseDomain
+    })
     .from(${resources})
-    .where(inArray(${resources}.fullDomain, candidates));
-  const domain = candidates.find((c) => rows.some((r) => r.fullDomain === c));
-  return domain ? resolveExitNodesExact(domain, publicKey) : [];
+    .where(inArray(${resources}.fullDomain, [hostname, base, parent]));
+  const match =
+    rows.find((r) => r.fullDomain === hostname) ??
+    rows.find((r) => r.fullDomain === base && r.wildcard && r.matchBaseDomain) ??
+    rows.find((r) => r.fullDomain === parent && r.wildcard);
+  return match ? resolveExitNodesExact(match.fullDomain, publicKey) : [];
 }
 `;
 
