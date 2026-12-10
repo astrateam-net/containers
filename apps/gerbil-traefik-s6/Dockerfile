@@ -16,10 +16,24 @@
 
 ARG VERSION
 ARG TRAEFIK_VERSION
+ARG GO_VERSION
 
 # Traefik ships a static, CGO-free binary — lift it straight out of the
 # official image.
 FROM traefik:${TRAEFIK_VERSION} AS traefik
+
+# Gerbil rebuilt from its tag with patches/ applied, as upstream's own Dockerfile builds it.
+FROM golang:${GO_VERSION}-alpine AS gerbil
+ARG VERSION
+RUN apk add --no-cache git
+WORKDIR /src
+RUN git init -q \
+ && git remote add origin https://github.com/fosrl/gerbil.git \
+ && git fetch -q --depth 1 origin "refs/tags/${VERSION}" \
+ && git checkout -q FETCH_HEAD
+COPY patches /patches
+RUN git apply --verbose /patches/*.patch \
+ && CGO_ENABLED=0 GOOS=linux go build -o /gerbil
 
 # Base = Gerbil's own image (Alpine + iptables/iproute2 already present, which
 # the Traefik binary has no problem running on). No Node here — Pangolin is
@@ -37,6 +51,7 @@ RUN apk add --no-cache ca-certificates xz
 
 # Traefik binary from the stage above.
 COPY --from=traefik /usr/local/bin/traefik /usr/local/bin/traefik
+COPY --from=gerbil /gerbil /usr/local/bin/gerbil
 
 # s6-overlay v3 (arch-mapped from Docker's TARGETARCH so image-all can build
 # both linux/amd64 and linux/arm64).
