@@ -1,0 +1,9 @@
+schemaVersion: "2.0.0"
+
+metadataTest:
+  entrypoint: ["/usr/local/bin/openbot-coturn"]
+
+commandTests:
+  - name: TURN server and OpenBot configuration
+    command: sh
+    args: ["-ec", "command -v turnserver && test -x /usr/local/bin/openbot-coturn && test -r /etc/coturn/openbot.conf"]

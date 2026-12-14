@@ -1,0 +1,11 @@
+schemaVersion: "2.0.0"
+
+metadataTest:
+  user: bun
+  workdir: /app/remote/api
+  entrypoint: ["bun", "src/index.ts"]
+
+commandTests:
+  - name: signal entrypoint and writable state directory
+    command: sh
+    args: ["-ec", "test -r src/index.ts && test -w /var/lib/openbot-signal"]
