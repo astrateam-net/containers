@@ -31,6 +31,8 @@ Images are built for `linux/amd64` and `linux/arm64`, versioned with semver tags
 | [newt-swarm](apps/newt-swarm/) | `ghcr.io/astrateam-net/newt-swarm` | `1.22.0` |
 | [obsync](apps/obsync/) | `ghcr.io/astrateam-net/obsync` | `3.5.3` |
 | [octodns](apps/octodns/) | `ghcr.io/astrateam-net/octodns` | `1.22.0` |
+| [openbot-coturn](apps/openbot-coturn/) | `ghcr.io/astrateam-net/openbot-coturn` | `0.89.0` |
+| [openbot-signal](apps/openbot-signal/) | `ghcr.io/astrateam-net/openbot-signal` | `0.89.0` |
 | [orb-agent](apps/orb-agent/) | `ghcr.io/astrateam-net/orb-agent` | `2.17.0` |
 | [pangolin](apps/pangolin/) | `ghcr.io/astrateam-net/pangolin` | `1.28.3` |
 | [postgres-pgbackrest](apps/postgres-pgbackrest/) | `ghcr.io/astrateam-net/postgres-pgbackrest` | `17.8.0` |
