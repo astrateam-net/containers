@@ -1,0 +1,158 @@
+diff --git a/providers/rfc2136/ownership_wildcard_test.go b/providers/rfc2136/ownership_wildcard_test.go
+new file mode 100644
+index 0000000..9d975e2
+--- /dev/null
++++ b/providers/rfc2136/ownership_wildcard_test.go
+@@ -0,0 +1,83 @@
++package rfc2136
++
++import (
++	"context"
++	"net"
++	"testing"
++	"time"
++
++	"github.com/maxfield-allison/dnsweaver/pkg/dnsupdate"
++	"github.com/maxfield-allison/dnsweaver/pkg/provider"
++	"github.com/miekg/dns"
++)
++
++// serveWildcardOwnershipZone simulates a zone with "*.example.com. CNAME proxy.example.net."
++// where absent TXT names (including _dnsweaver-state.example.com. and _dnsweaver-catalog-0.example.com.)
++// return a CNAME instead of NXDOMAIN.
++func serveWildcardOwnershipZone(t *testing.T, realTXT map[string]string) string {
++	t.Helper()
++	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	mux := dns.NewServeMux()
++	mux.HandleFunc("example.com.", func(w dns.ResponseWriter, r *dns.Msg) {
++		m := new(dns.Msg)
++		m.SetReply(r)
++		q := r.Question[0]
++		if txt, ok := realTXT[q.Name]; ok && q.Qtype == dns.TypeTXT {
++			rr, _ := dns.NewRR(q.Name + ` 300 IN TXT "` + txt + `"`)
++			m.Answer = append(m.Answer, rr)
++		} else {
++			rr, _ := dns.NewRR(q.Name + " 300 IN CNAME proxy.example.net.")
++			m.Answer = append(m.Answer, rr)
++		}
++		_ = w.WriteMsg(m)
++	})
++	srv := &dns.Server{PacketConn: pc, Handler: mux}
++	go func() { _ = srv.ActivateAndServe() }()
++	t.Cleanup(func() { _ = srv.Shutdown() })
++	return pc.LocalAddr().String()
++}
++
++func TestOwnership_IgnoresWildcardCNAME(t *testing.T) {
++	catalog0 := dnsupdate.CatalogPrefix + "0.example.com."
++	marker := provider.OwnershipRecordName("app.example.com") + "."
++	markerVal := "heritage=dnsweaver,instance=test"
++	addr := serveWildcardOwnershipZone(t, map[string]string{
++		catalog0: "app.example.com",
++		marker:   markerVal,
++	})
++
++	p, err := New("test", &Config{
++		Server:  addr,
++		Zone:    "example.com.",
++		TTL:     300,
++		Timeout: 2,
++	})
++	if err != nil {
++		t.Fatalf("New: %v", err)
++	}
++
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++
++	// Absent ownership marker hits wildcard CNAME -> must return empty, not a CNAME record.
++	absent, err := p.ReadOwnershipRecord(ctx, "_dnsweaver.missing.example.com")
++	if err != nil {
++		t.Fatalf("ReadOwnershipRecord(missing): %v", err)
++	}
++	if len(absent) != 0 {
++		t.Fatalf("ReadOwnershipRecord(missing) = %+v, want empty", absent)
++	}
++
++	// Absent _dnsweaver-state.example.com hits wildcard CNAME -> ListOwnershipState must succeed
++	// and still recover the legacy marker from the catalog.
++	records, err := p.ListOwnershipState(ctx)
++	if err != nil {
++		t.Fatalf("ListOwnershipState: %v", err)
++	}
++	if len(records) != 1 || records[0].Type != provider.RecordTypeTXT || records[0].Target != markerVal {
++		t.Fatalf("ListOwnershipState = %+v, want single legacy marker TXT", records)
++	}
++}
+diff --git a/providers/rfc2136/provider.go b/providers/rfc2136/provider.go
+index e8ed62b..c86f049 100644
+--- a/providers/rfc2136/provider.go
++++ b/providers/rfc2136/provider.go
+@@ -144,17 +144,25 @@ func (p *Provider) EnableLegacyOwnership() { p.EnableCompactOwnership(); p.legac
+ // OwnershipDiscoveryName is queried directly on servers without zone enumeration.
+ func (p *Provider) OwnershipDiscoveryName() string { return provider.OwnershipManifestName(p.zone) }
+ 
++func isExactOwnershipTXT(r dnsupdate.Record, fqdn string) bool {
++	return r.Type == dns.TypeTXT && strings.EqualFold(dns.Fqdn(r.Name), dns.Fqdn(fqdn))
++}
++
+ // ReadOwnershipRecord verifies staged pages through an exact-name TXT query.
+ func (p *Provider) ReadOwnershipRecord(ctx context.Context, name string) ([]provider.Record, error) {
+ 	if p.client == nil {
+ 		return nil, fmt.Errorf("RFC 2136 client is unavailable")
+ 	}
+-	raw, err := p.client.Query(ctx, p.ensureFQDN(name), dns.TypeTXT)
++	fqdn := p.ensureFQDN(name)
++	raw, err := p.client.Query(ctx, fqdn, dns.TypeTXT)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 	records := make([]provider.Record, 0, len(raw))
+ 	for _, r := range raw {
++		if !isExactOwnershipTXT(r, fqdn) {
++			continue
++		}
+ 		record, err := p.fromRFC2136Record(r)
+ 		if err != nil {
+ 			return nil, err
+@@ -171,13 +179,19 @@ func (p *Provider) ListOwnershipState(ctx context.Context) ([]provider.Record, e
+ 		return nil, fmt.Errorf("RFC 2136 client is unavailable")
+ 	}
+ 	anchor := provider.OwnershipManifestName(p.zone)
+-	manifests, err := p.client.Query(ctx, p.ensureFQDN(anchor), dns.TypeTXT)
++	anchorFQDN := p.ensureFQDN(anchor)
++	manifests, err := p.client.Query(ctx, anchorFQDN, dns.TypeTXT)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("querying ownership manifests: %w", err)
+ 	}
+ 	var records []provider.Record
+ 	names := make(map[string]bool)
+ 	for _, raw := range manifests {
++		// In a zone with a wildcard (*.zone CNAME ...), querying an absent
++		// manifest name returns the wildcard's CNAME instead of NXDOMAIN.
++		if !isExactOwnershipTXT(raw, anchorFQDN) {
++			continue
++		}
+ 		record, err := p.fromRFC2136Record(raw)
+ 		if err != nil {
+ 			return nil, err
+@@ -192,11 +206,15 @@ func (p *Provider) ListOwnershipState(ctx context.Context) ([]provider.Record, e
+ 		}
+ 	}
+ 	for name := range names {
+-		pages, err := p.client.Query(ctx, p.ensureFQDN(name), dns.TypeTXT)
++		pageFQDN := p.ensureFQDN(name)
++		pages, err := p.client.Query(ctx, pageFQDN, dns.TypeTXT)
+ 		if err != nil {
+ 			return nil, fmt.Errorf("querying ownership page: %w", err)
+ 		}
+ 		for _, raw := range pages {
++			if !isExactOwnershipTXT(raw, pageFQDN) {
++				continue
++			}
+ 			record, err := p.fromRFC2136Record(raw)
+ 			if err != nil {
+ 				return nil, err
