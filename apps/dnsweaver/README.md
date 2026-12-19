@@ -9,6 +9,7 @@ built from source at the upstream tag plus [`patches/`](patches/).
 |---|---|
 | `0001-rfc2136-dns-over-tls` | `USE_TLS` on the `rfc2136` provider: UPDATE, queries and AXFR over DNS over TLS. |
 | `0002-rfc2136-catalog-wildcard` | The hostname catalog stops at the first chunk with no TXT of its own, so a zone wildcard cannot loop it. |
+| `0003-rfc2136-ownership-wildcard` | Ownership manifest, page, and marker TXT queries ignore non-TXT wildcard CNAME answers. |
 
 ### `0001-rfc2136-dns-over-tls`
 
@@ -53,3 +54,14 @@ container. Upstream v3.6.1 and `main` still break only on an empty answer.
 A chunk now counts only when the answer holds a TXT owned by the chunk name itself; anything else
 ends the catalog. `TestCatalog_Load_StopsAtWildcardCNAME` serves such a zone in-process: without
 the patch the load reaches chunk ~46 000 and times out, with it one chunk loads.
+
+### `0003-rfc2136-ownership-wildcard`
+
+In `v3.6.1` the `rfc2136` provider also queries TXT `_dnsweaver-state.<zone>` (and page / marker
+names) during `ListOwnershipState` and `ReadOwnershipRecord`. In a zone with a wildcard CNAME
+(`*.sslk.cc CNAME …`), querying an absent manifest name returns the wildcard's CNAME rather than
+NXDOMAIN; without filtering, `DecodeOwnershipManifest` fails with `unsupported ownership manifest`
+and aborts the entire reconciliation across all providers.
+
+`ReadOwnershipRecord` and `ListOwnershipState` now keep only `TXT` RRs matching the queried FQDN,
+ignoring wildcard CNAME answers (`TestOwnership_IgnoresWildcardCNAME`).
