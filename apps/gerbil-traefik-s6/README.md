@@ -78,11 +78,15 @@ its config) and Traefik answers `/ping` on `:80` — the mounted config must ena
 
 ### Traefik plugins are baked in
 
-Badger and the CrowdSec bouncer ship under `/plugins-local/src/<moduleName>` and
-are loaded as `experimental.localPlugins` — no download at start. A remote
-`experimental.plugins` entry is fetched on every start; a boot-time DNS miss
-leaves Traefik up without the plugin, rejecting every router that uses it (404 on
-all hosts, container still healthy). Declare them in the mounted config as:
+Badger, the CrowdSec bouncer, and the in-tree `snimatch` plugin ship under
+`/plugins-local/src/<moduleName>` and are loaded as `experimental.localPlugins`
+— no download at start. A remote `experimental.plugins` entry is fetched on
+every start; a boot-time DNS miss leaves Traefik up without the plugin,
+rejecting every router that uses it (404 on all hosts, container still healthy).
+`snimatch` returns `421 Misdirected Request` when an HTTPS request's `Host`
+differs from its TLS SNI (RFC 9113 §9.1.2, preventing HTTP/2 connection
+coalescing from landing on the wrong Gerbil exit node under wildcard certs).
+Declare them in the mounted config as:
 
 ```yaml
 experimental:
@@ -91,6 +95,8 @@ experimental:
       moduleName: github.com/fosrl/badger
     crowdsec:
       moduleName: github.com/maxlerebourg/crowdsec-bouncer-traefik-plugin
+    snimatch:
+      moduleName: github.com/astrateam-net/snimatch
 ```
 
 Bumping a plugin means rebuilding the image.

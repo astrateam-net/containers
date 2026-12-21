@@ -29,6 +29,9 @@ fileExistenceTests:
   - name: crowdsec local plugin
     path: /plugins-local/src/github.com/maxlerebourg/crowdsec-bouncer-traefik-plugin/.traefik.yml
     shouldExist: true
+  - name: snimatch local plugin
+    path: /plugins-local/src/github.com/astrateam-net/snimatch/.traefik.yml
+    shouldExist: true
   - name: healthcheck
     path: /usr/bin/healthcheck.sh
     shouldExist: true
