@@ -2,7 +2,7 @@ target "docker-metadata-action" {}
 
 variable "VERSION" {
   // renovate: datasource=github-releases depName=hhftechnology/middleware-manager
-  default = "v4.5.0"
+  default = "v5.2.0"
 }
 
 variable "SOURCE" {
