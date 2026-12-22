@@ -35,9 +35,6 @@ COPY patches /patches
 RUN git apply --verbose /patches/*.patch \
  && CGO_ENABLED=0 GOOS=linux go build -o /gerbil
 
-COPY plugins/snimatch /plugins/snimatch
-RUN cd /plugins/snimatch && go test -v ./...
-
 # Base = Gerbil's own image (Alpine + iptables/iproute2 already present, which
 # the Traefik binary has no problem running on). No Node here — Pangolin is
 # external.
@@ -83,9 +80,6 @@ RUN set -eu; \
     }; \
     fetch fosrl/badger "${BADGER_VERSION}"; \
     fetch maxlerebourg/crowdsec-bouncer-traefik-plugin "${CROWDSEC_PLUGIN_VERSION}"
-
-COPY plugins/snimatch /plugins-local/src/github.com/astrateam-net/snimatch
-RUN rm -f /plugins-local/src/github.com/astrateam-net/snimatch/*_test.go
 
 COPY rootfs /
 RUN chmod +x \
