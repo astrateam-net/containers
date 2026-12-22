@@ -15,3 +15,13 @@ fileExistenceTests:
   - name: migrations
     path: /app/database/migrations.sql
     shouldExist: true
+  - name: service templates
+    path: /app/config/templates_services.yaml
+    shouldExist: true
+
+metadataTest:
+  envVars:
+    - key: LISTEN_ADDR
+      value: "0.0.0.0"
+    - key: PORT
+      value: "3456"
