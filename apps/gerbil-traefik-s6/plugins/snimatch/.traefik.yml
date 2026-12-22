@@ -1,6 +1,0 @@
-displayName: SNI Host Match
-type: middleware
-import: github.com/astrateam-net/snimatch
-summary: Rejects HTTPS requests whose Host does not match TLS SNI with 421 Misdirected Request.
-testData:
-  notFoundOnMatch: false

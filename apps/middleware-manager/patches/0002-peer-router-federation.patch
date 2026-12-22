@@ -1,0 +1,870 @@
+diff --git a/services/config_proxy.go b/services/config_proxy.go
+index 1054ec0..ef95fb3 100644
+--- a/services/config_proxy.go
++++ b/services/config_proxy.go
+@@ -135,6 +135,13 @@ type ConfigProxy struct {
+ 	pangolinURL   string
+ 	pangolinToken string
+ 	httpClient    *http.Client
++	peerClient    *http.Client
++
++	// Peer federation (L7 full-mesh routing for HTTP/2 coalesced requests)
++	peers          []PeerSource
++	peerEntrypoint string
++	peerCache      map[string]*ProxiedTraefikConfig
++	peerCacheMutex sync.RWMutex
+ 
+ 	// Caching
+ 	cache         *ProxiedTraefikConfig
+@@ -145,13 +152,21 @@ type ConfigProxy struct {
+ 
+ // NewConfigProxy creates a new config proxy instance
+ func NewConfigProxy(db *database.DB, configManager *ConfigManager, pangolinURL string) *ConfigProxy {
++	peers, err := ParsePeerSources(os.Getenv("PANGOLIN_PEERS"))
++	if err != nil {
++		log.Fatalf("Invalid PANGOLIN_PEERS configuration: %v", err)
++	}
+ 	return &ConfigProxy{
+-		db:            db,
+-		configManager: configManager,
+-		pangolinURL:   pangolinURL,
+-		pangolinToken: util.SecretEnv("PANGOLIN_CONFIG_TOKEN"),
+-		httpClient:    HTTPClientWithTimeout(10 * time.Second),
+-		cacheDuration: 5 * time.Second, // Match typical Traefik poll interval
++		db:             db,
++		configManager:  configManager,
++		pangolinURL:    pangolinURL,
++		pangolinToken:  util.SecretEnv("PANGOLIN_CONFIG_TOKEN"),
++		httpClient:     HTTPClientWithTimeout(10 * time.Second),
++		peerClient:     HTTPClientWithTimeout(defaultPeerHTTPTimeout),
++		peers:          peers,
++		peerEntrypoint: resolvePeerEntrypointFromEnv(),
++		peerCache:      make(map[string]*ProxiedTraefikConfig, len(peers)),
++		cacheDuration:  5 * time.Second, // Match typical Traefik poll interval
+ 	}
+ }
+ 
+@@ -182,6 +197,9 @@ func (cp *ConfigProxy) GetMergedConfig() (*ProxiedTraefikConfig, error) {
+ 		return nil, fmt.Errorf("failed to merge MW-manager config: %w", err)
+ 	}
+ 
++	// Federate peer exit-node routers (L7 mesh for HTTP/2 connection coalescing)
++	cp.federatePeerRouters(config)
++
+ 	// Remove empty protocol sections so Traefik doesn't reject blank configs
+ 	cp.pruneEmptySections(config)
+ 
+diff --git a/services/peer_federation.go b/services/peer_federation.go
+new file mode 100644
+index 0000000..24f935d
+--- /dev/null
++++ b/services/peer_federation.go
+@@ -0,0 +1,502 @@
++package services
++
++import (
++	"encoding/json"
++	"fmt"
++	"io"
++	"log"
++	"net/http"
++	"net/url"
++	"os"
++	"regexp"
++	"sort"
++	"strings"
++	"sync"
++	"time"
++)
++
++const (
++	defaultPeerEntrypoint  = "peer"
++	defaultPeerHTTPTimeout = 3 * time.Second
++)
++
++var validPeerNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]*$`)
++
++// PeerSource describes a remote Pangolin control-plane node and the internal
++// HTTP URL of its co-located Traefik peer entrypoint.
++type PeerSource struct {
++	Name        string
++	PangolinURL string
++	ForwardURL  string
++}
++
++// ParsePeerSources parses PANGOLIN_PEERS entries of the form:
++//
++//	name=http://pangolin_peer:3001/api/v1|http://gerbil-traefik-s6_peer:8081,...
++//
++// Empty input disables peer federation and preserves single-node behavior.
++func ParsePeerSources(raw string) ([]PeerSource, error) {
++	trimmed := strings.TrimSpace(raw)
++	if trimmed == "" {
++		return nil, nil
++	}
++
++	entries := strings.Split(trimmed, ",")
++	peers := make([]PeerSource, 0, len(entries))
++	seenNames := make(map[string]struct{}, len(entries))
++
++	for _, entry := range entries {
++		entry = strings.TrimSpace(entry)
++		if entry == "" {
++			continue
++		}
++		eqIdx := strings.IndexByte(entry, '=')
++		if eqIdx <= 0 {
++			return nil, fmt.Errorf("invalid PANGOLIN_PEERS entry %q: expected <name>=<pangolin_url>|<forward_url>", entry)
++		}
++		name := strings.TrimSpace(entry[:eqIdx])
++		rest := strings.TrimSpace(entry[eqIdx+1:])
++		if !validPeerNamePattern.MatchString(name) {
++			return nil, fmt.Errorf("invalid peer name %q in PANGOLIN_PEERS: must match %s", name, validPeerNamePattern.String())
++		}
++		if _, exists := seenNames[name]; exists {
++			return nil, fmt.Errorf("duplicate peer name %q in PANGOLIN_PEERS", name)
++		}
++
++		pipeIdx := strings.IndexByte(rest, '|')
++		if pipeIdx <= 0 || pipeIdx >= len(rest)-1 {
++			return nil, fmt.Errorf("invalid PANGOLIN_PEERS entry %q: expected <pangolin_url>|<forward_url>", entry)
++		}
++		pangolinURL := strings.TrimRight(strings.TrimSpace(rest[:pipeIdx]), "/")
++		forwardURL := strings.TrimRight(strings.TrimSpace(rest[pipeIdx+1:]), "/")
++
++		if err := validateHTTPURL(pangolinURL); err != nil {
++			return nil, fmt.Errorf("invalid pangolin_url for peer %q: %w", name, err)
++		}
++		if err := validateHTTPURL(forwardURL); err != nil {
++			return nil, fmt.Errorf("invalid forward_url for peer %q: %w", name, err)
++		}
++
++		seenNames[name] = struct{}{}
++		peers = append(peers, PeerSource{
++			Name:        name,
++			PangolinURL: pangolinURL,
++			ForwardURL:  forwardURL,
++		})
++	}
++
++	return peers, nil
++}
++
++func validateHTTPURL(rawURL string) error {
++	parsed, err := url.Parse(rawURL)
++	if err != nil {
++		return err
++	}
++	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
++		return fmt.Errorf("must be an absolute http(s) URL, got %q", rawURL)
++	}
++	return nil
++}
++
++func resolvePeerEntrypointFromEnv() string {
++	if ep := strings.TrimSpace(os.Getenv("PANGOLIN_PEER_ENTRYPOINT")); ep != "" {
++		return ep
++	}
++	return defaultPeerEntrypoint
++}
++
++func buildTraefikConfigEndpointURL(base string) string {
++	trimmed := strings.TrimSuffix(base, "/")
++	if strings.HasSuffix(trimmed, "/api/v1") {
++		return trimmed + "/traefik-config"
++	}
++	return trimmed + "/api/v1/traefik-config"
++}
++
++type federatedRouterCandidate struct {
++	entryPoint     string // "websecure" or "web"
++	rule           string
++	priority       int
++	hasPriority    bool
++	tls            map[string]interface{}
++	webMiddlewares []string
++	peers          []PeerSource
++}
++
++// SetPeers configures peer federation sources (used by startup and unit tests).
++func (cp *ConfigProxy) SetPeers(peers []PeerSource, peerEntrypoint string) {
++	cp.peerCacheMutex.Lock()
++	cp.peers = peers
++	if strings.TrimSpace(peerEntrypoint) == "" {
++		cp.peerEntrypoint = defaultPeerEntrypoint
++	} else {
++		cp.peerEntrypoint = strings.TrimSpace(peerEntrypoint)
++	}
++	cp.peerCache = make(map[string]*ProxiedTraefikConfig, len(peers))
++	cp.peerCacheMutex.Unlock()
++	cp.InvalidateCache()
++}
++
++func (cp *ConfigProxy) fetchSinglePeerConfig(peer PeerSource) (*ProxiedTraefikConfig, error) {
++	endpoint := buildTraefikConfigEndpointURL(peer.PangolinURL)
++	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
++	if err != nil {
++		return nil, fmt.Errorf("create request: %w", err)
++	}
++	if cp.pangolinToken != "" {
++		req.Header.Set("Authorization", "Bearer "+cp.pangolinToken)
++	}
++
++	client := cp.peerClient
++	if client == nil {
++		client = cp.httpClient
++	}
++
++	resp, err := client.Do(req)
++	if err != nil {
++		return nil, fmt.Errorf("HTTP request failed: %w", err)
++	}
++	defer resp.Body.Close()
++
++	if resp.StatusCode != http.StatusOK {
++		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
++		return nil, fmt.Errorf("status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
++	}
++
++	var cfg ProxiedTraefikConfig
++	if err := json.NewDecoder(io.LimitReader(resp.Body, 10*1024*1024)).Decode(&cfg); err != nil {
++		return nil, fmt.Errorf("decode JSON: %w", err)
++	}
++	cp.initializeConfigMaps(&cfg)
++	return &cfg, nil
++}
++
++func (cp *ConfigProxy) fetchAllPeerConfigs(peers []PeerSource) map[string]*ProxiedTraefikConfig {
++	results := make(map[string]*ProxiedTraefikConfig, len(peers))
++	var resultsMu sync.Mutex
++	var wg sync.WaitGroup
++
++	for _, peer := range peers {
++		wg.Add(1)
++		go func(p PeerSource) {
++			defer wg.Done()
++			cfg, err := cp.fetchSinglePeerConfig(p)
++			if err != nil {
++				cp.peerCacheMutex.RLock()
++				stale := cp.peerCache[p.Name]
++				cp.peerCacheMutex.RUnlock()
++				if stale != nil {
++					log.Printf("Warning: peer Pangolin %q (%s) fetch failed, using cached snapshot: %v", p.Name, p.PangolinURL, err)
++					resultsMu.Lock()
++					results[p.Name] = stale
++					resultsMu.Unlock()
++					return
++				}
++				log.Printf("Warning: peer Pangolin %q (%s) fetch failed with no cached snapshot: %v", p.Name, p.PangolinURL, err)
++				return
++			}
++
++			cp.peerCacheMutex.Lock()
++			if cp.peerCache == nil {
++				cp.peerCache = make(map[string]*ProxiedTraefikConfig)
++			}
++			cp.peerCache[p.Name] = cfg
++			cp.peerCacheMutex.Unlock()
++
++			resultsMu.Lock()
++			results[p.Name] = cfg
++			resultsMu.Unlock()
++		}(peer)
++	}
++
++	wg.Wait()
++	return results
++}
++
++// federatePeerRouters builds an L7 full-mesh routing table across peer exit nodes:
++//  1. Every local websecure router gets a plain-HTTP `<router>-peer` clone on `cp.peerEntrypoint`
++//     (tls omitted so Traefik matches plain HTTP arriving over the internal Swarm overlay).
++//  2. Every remote router absent on this node is added on `websecure` (and `web` for redirects)
++//     pointing to a shared `peer-<node>` loadBalancer targeting `<forward_url>`.
++//
++// Loop safety is structural: `<router>-peer` only binds `cp.peerEntrypoint` and only targets local
++// services, while synthetic `peer-<node>` routers only bind `websecure`/`web`, so a request
++// entering `cp.peerEntrypoint` can never forward to another peer (`max_hops <= 1`).
++func (cp *ConfigProxy) federatePeerRouters(config *ProxiedTraefikConfig) {
++	if config == nil || config.HTTP == nil {
++		return
++	}
++
++	cp.peerCacheMutex.RLock()
++	peers := cp.peers
++	peerEntrypoint := cp.peerEntrypoint
++	cp.peerCacheMutex.RUnlock()
++
++	if len(peers) == 0 {
++		return
++	}
++	if peerEntrypoint == "" {
++		peerEntrypoint = defaultPeerEntrypoint
++	}
++
++	localKeys := make([]string, 0, len(config.HTTP.Routers))
++	for k := range config.HTTP.Routers {
++		localKeys = append(localKeys, k)
++	}
++	sort.Strings(localKeys)
++
++	localRouterSet := make(map[string]struct{}, len(localKeys)*2)
++	localEntrypointRuleSet := make(map[string]struct{}, len(localKeys)*2)
++
++	// Step 1: Record all local routers and expose local websecure routers on the internal peer entrypoint.
++	for _, routerKey := range localKeys {
++		localRouterSet[routerKey] = struct{}{}
++		routerMap, ok := config.HTTP.Routers[routerKey].(map[string]interface{})
++		if !ok {
++			continue
++		}
++
++		eps := extractStringSliceField(routerMap["entryPoints"])
++		rule, _ := routerMap["rule"].(string)
++		for _, ep := range eps {
++			if rule != "" {
++				localEntrypointRuleSet[ep+"\x00"+rule] = struct{}{}
++			}
++		}
++
++		if !sliceContainsString(eps, "websecure") || sliceContainsString(eps, peerEntrypoint) {
++			continue
++		}
++		svc, _ := routerMap["service"].(string)
++		if svc == "" || rule == "" {
++			continue
++		}
++
++		peerRouterKey := routerKey + "-peer"
++		if _, exists := config.HTTP.Routers[peerRouterKey]; exists {
++			continue
++		}
++
++		peerClone := map[string]interface{}{
++			"entryPoints": []string{peerEntrypoint},
++			"service":     svc,
++			"rule":        rule,
++		}
++		if mws := extractStringSliceField(routerMap["middlewares"]); len(mws) > 0 {
++			peerClone["middlewares"] = mws
++		}
++		if prio, hasPrio := extractIntField(routerMap["priority"]); hasPrio {
++			peerClone["priority"] = prio
++		}
++		config.HTTP.Routers[peerRouterKey] = peerClone
++		localRouterSet[peerRouterKey] = struct{}{}
++	}
++
++	// Step 2: Fetch peer configs concurrently (with per-peer last-known-good fallback).
++	peerConfigs := cp.fetchAllPeerConfigs(peers)
++	if len(peerConfigs) == 0 {
++		return
++	}
++
++	// Step 3: Collect non-local routers across peers in configured peer order.
++	candidates := make(map[string]*federatedRouterCandidate)
++	for _, peer := range peers {
++		peerCfg := peerConfigs[peer.Name]
++		if peerCfg == nil || peerCfg.HTTP == nil {
++			continue
++		}
++
++		peerRouterKeys := make([]string, 0, len(peerCfg.HTTP.Routers))
++		for k := range peerCfg.HTTP.Routers {
++			peerRouterKeys = append(peerRouterKeys, k)
++		}
++		sort.Strings(peerRouterKeys)
++
++		for _, routerKey := range peerRouterKeys {
++			if strings.HasSuffix(routerKey, "-peer") {
++				continue
++			}
++			if _, isLocal := localRouterSet[routerKey]; isLocal {
++				continue
++			}
++
++			routerMap, ok := peerCfg.HTTP.Routers[routerKey].(map[string]interface{})
++			if !ok {
++				continue
++			}
++			rule, _ := routerMap["rule"].(string)
++			if rule == "" {
++				continue
++			}
++			eps := extractStringSliceField(routerMap["entryPoints"])
++
++			var targetEP string
++			switch {
++			case sliceContainsString(eps, "websecure"):
++				targetEP = "websecure"
++			case sliceContainsString(eps, "web"):
++				targetEP = "web"
++			default:
++				continue
++			}
++
++			if _, hasLocalRule := localEntrypointRuleSet[targetEP+"\x00"+rule]; hasLocalRule {
++				continue
++			}
++
++			existing, exists := candidates[routerKey]
++			if exists {
++				if existing.entryPoint == targetEP && !peerListContains(existing.peers, peer.Name) {
++					existing.peers = append(existing.peers, peer)
++				}
++				continue
++			}
++
++			prio, hasPrio := extractIntField(routerMap["priority"])
++			var tlsCopy map[string]interface{}
++			if tlsMap, ok := routerMap["tls"].(map[string]interface{}); ok {
++				tlsCopy = cloneShallowMap(tlsMap)
++			}
++
++			var webMws []string
++			if targetEP == "web" {
++				for _, mwName := range extractStringSliceField(routerMap["middlewares"]) {
++					if _, existsLocally := config.HTTP.Middlewares[mwName]; !existsLocally {
++						if peerMw, existsOnPeer := peerCfg.HTTP.Middlewares[mwName]; existsOnPeer && mwName == "redirect-to-https" {
++							config.HTTP.Middlewares[mwName] = peerMw
++						}
++					}
++					if _, existsLocally := config.HTTP.Middlewares[mwName]; existsLocally {
++						webMws = append(webMws, mwName)
++					}
++				}
++			}
++
++			candidates[routerKey] = &federatedRouterCandidate{
++				entryPoint:     targetEP,
++				rule:           rule,
++				priority:       prio,
++				hasPriority:    hasPrio,
++				tls:            tlsCopy,
++				webMiddlewares: webMws,
++				peers:          []PeerSource{peer},
++			}
++		}
++	}
++
++	// Step 4: Emit shared peer-<node> services and synthetic edge routers.
++	candidateKeys := make([]string, 0, len(candidates))
++	for k := range candidates {
++		candidateKeys = append(candidateKeys, k)
++	}
++	sort.Strings(candidateKeys)
++
++	for _, routerKey := range candidateKeys {
++		cand := candidates[routerKey]
++		svcName := buildPeerServiceName(cand.peers)
++		if _, exists := config.HTTP.Services[svcName]; !exists {
++			servers := make([]map[string]interface{}, 0, len(cand.peers))
++			for _, p := range cand.peers {
++				servers = append(servers, map[string]interface{}{
++					"url": p.ForwardURL,
++				})
++			}
++			config.HTTP.Services[svcName] = map[string]interface{}{
++				"loadBalancer": map[string]interface{}{
++					"passHostHeader": true,
++					"servers":        servers,
++				},
++			}
++		}
++
++		syntheticRouter := map[string]interface{}{
++			"entryPoints": []string{cand.entryPoint},
++			"service":     svcName,
++			"rule":        cand.rule,
++		}
++		if cand.hasPriority {
++			syntheticRouter["priority"] = cand.priority
++		}
++		if cand.entryPoint == "websecure" {
++			if cand.tls != nil {
++				syntheticRouter["tls"] = cand.tls
++			} else {
++				syntheticRouter["tls"] = map[string]interface{}{}
++			}
++		} else if len(cand.webMiddlewares) > 0 {
++			syntheticRouter["middlewares"] = cand.webMiddlewares
++		}
++
++		config.HTTP.Routers[routerKey] = syntheticRouter
++	}
++}
++
++func buildPeerServiceName(peers []PeerSource) string {
++	names := make([]string, 0, len(peers))
++	for _, p := range peers {
++		names = append(names, p.Name)
++	}
++	return "peer-" + strings.Join(names, "--")
++}
++
++func peerListContains(peers []PeerSource, name string) bool {
++	for _, p := range peers {
++		if p.Name == name {
++			return true
++		}
++	}
++	return false
++}
++
++func extractStringSliceField(raw interface{}) []string {
++	switch v := raw.(type) {
++	case []string:
++		out := make([]string, len(v))
++		copy(out, v)
++		return out
++	case []interface{}:
++		out := make([]string, 0, len(v))
++		for _, item := range v {
++			if s, ok := item.(string); ok {
++				out = append(out, s)
++			}
++		}
++		return out
++	default:
++		return nil
++	}
++}
++
++func extractIntField(raw interface{}) (int, bool) {
++	switch v := raw.(type) {
++	case int:
++		return v, true
++	case float64:
++		return int(v), true
++	case int64:
++		return int(v), true
++	default:
++		return 0, false
++	}
++}
++
++func sliceContainsString(items []string, target string) bool {
++	for _, item := range items {
++		if item == target {
++			return true
++		}
++	}
++	return false
++}
++
++func cloneShallowMap(src map[string]interface{}) map[string]interface{} {
++	if src == nil {
++		return nil
++	}
++	dst := make(map[string]interface{}, len(src))
++	for k, v := range src {
++		dst[k] = v
++	}
++	return dst
++}
+diff --git a/services/peer_federation_test.go b/services/peer_federation_test.go
+new file mode 100644
+index 0000000..29b4d39
+--- /dev/null
++++ b/services/peer_federation_test.go
+@@ -0,0 +1,300 @@
++package services
++
++import (
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"sync/atomic"
++	"testing"
++)
++
++func TestParsePeerSources(t *testing.T) {
++	peers, err := ParsePeerSources("")
++	if err != nil || len(peers) != 0 {
++		t.Fatalf("empty input: got (%v, %v), want (nil, nil)", peers, err)
++	}
++
++	raw := " msk-tw-02 = http://pangolin_msk-tw-02:3001/api/v1/ | http://gerbil-traefik-s6_msk-tw-02:8081/ , msk-tw-03=http://pangolin_msk-tw-03:3001|http://gerbil-traefik-s6_msk-tw-03:8081 "
++	peers, err = ParsePeerSources(raw)
++	if err != nil {
++		t.Fatalf("valid input failed: %v", err)
++	}
++	if len(peers) != 2 {
++		t.Fatalf("got %d peers, want 2", len(peers))
++	}
++	if peers[0].Name != "msk-tw-02" || peers[0].PangolinURL != "http://pangolin_msk-tw-02:3001/api/v1" || peers[0].ForwardURL != "http://gerbil-traefik-s6_msk-tw-02:8081" {
++		t.Fatalf("unexpected peers[0]: %+v", peers[0])
++	}
++	if peers[1].Name != "msk-tw-03" || peers[1].PangolinURL != "http://pangolin_msk-tw-03:3001" || peers[1].ForwardURL != "http://gerbil-traefik-s6_msk-tw-03:8081" {
++		t.Fatalf("unexpected peers[1]: %+v", peers[1])
++	}
++
++	invalidCases := []string{
++		"missing-equals",
++		"msk-tw-02=http://pangolin_msk-tw-02:3001",
++		"bad name=http://pangolin:3001|http://peer:8081",
++		"dup=http://a:3001|http://a:8081,dup=http://b:3001|http://b:8081",
++		"msk-tw-02=ftp://pangolin:3001|http://peer:8081",
++		"msk-tw-02=http://pangolin:3001|not-a-url",
++	}
++	for _, tc := range invalidCases {
++		if _, err := ParsePeerSources(tc); err == nil {
++			t.Errorf("ParsePeerSources(%q) succeeded, expected error", tc)
++		}
++	}
++}
++
++func TestPeerFederationMergesRemoteRoutersAndPreservesCycleFreedom(t *testing.T) {
++	const token = "shared-config-secret"
++
++	// Local node (msk-tw-01): owns MacBook (352) + shared multi-site AIOS-Connect (344).
++	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.Header.Get("Authorization") != "Bearer "+token {
++			w.WriteHeader(http.StatusUnauthorized)
++			return
++		}
++		_ = json.NewEncoder(w).Encode(map[string]interface{}{
++			"http": map[string]interface{}{
++				"middlewares": map[string]interface{}{
++					"badger":            map[string]interface{}{"plugin": map[string]interface{}{"badger": map[string]interface{}{}}},
++					"redirect-to-https": map[string]interface{}{"redirectScheme": map[string]interface{}{"scheme": "https"}},
++				},
++				"routers": map[string]interface{}{
++					"344-AIOS-Connect-router": map[string]interface{}{
++						"entryPoints": []string{"websecure"},
++						"middlewares": []string{"badger"},
++						"service":     "344-AIOS-Connect-service",
++						"rule":        "Host(`connect.aios.astrateam.net`)",
++						"priority":    100,
++						"tls":         map[string]interface{}{"certResolver": "file"},
++					},
++					"352-macbook-router": map[string]interface{}{
++						"entryPoints": []string{"websecure"},
++						"middlewares": []string{"badger"},
++						"service":     "352-macbook-service",
++						"rule":        "Host(`prod-f797.connect.aios.astrateam.net`)",
++						"priority":    100,
++						"tls":         map[string]interface{}{"certResolver": "file"},
++					},
++					"352-macbook-router-redirect": map[string]interface{}{
++						"entryPoints": []string{"web"},
++						"middlewares": []string{"redirect-to-https"},
++						"service":     "352-macbook-service",
++						"rule":        "Host(`prod-f797.connect.aios.astrateam.net`)",
++						"priority":    100,
++					},
++				},
++				"services": map[string]interface{}{
++					"344-AIOS-Connect-service": map[string]interface{}{
++						"loadBalancer": map[string]interface{}{
++							"servers": []map[string]interface{}{{"url": "http://100.89.130.8:47993"}},
++						},
++					},
++					"352-macbook-service": map[string]interface{}{
++						"loadBalancer": map[string]interface{}{
++							"servers": []map[string]interface{}{{"url": "http://100.89.130.28:65330"}},
++						},
++					},
++				},
++			},
++		})
++	}))
++	defer localSrv.Close()
++
++	var peer2Fail atomic.Bool
++
++	// Peer 2 (msk-tw-02): owns bastion (354), shared 344, and multi-peer app (500).
++	peer2Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.Header.Get("Authorization") != "Bearer "+token {
++			w.WriteHeader(http.StatusUnauthorized)
++			return
++		}
++		if peer2Fail.Load() {
++			w.WriteHeader(http.StatusBadGateway)
++			return
++		}
++		_ = json.NewEncoder(w).Encode(map[string]interface{}{
++			"http": map[string]interface{}{
++				"middlewares": map[string]interface{}{
++					"badger":                 map[string]interface{}{"plugin": map[string]interface{}{"badger": map[string]interface{}{}}},
++					"354-headers-middleware": map[string]interface{}{"headers": map[string]interface{}{}},
++					"redirect-to-https":      map[string]interface{}{"redirectScheme": map[string]interface{}{"scheme": "https"}},
++				},
++				"routers": map[string]interface{}{
++					"344-AIOS-Connect-router": map[string]interface{}{
++						"entryPoints": []string{"websecure"},
++						"middlewares": []string{"badger"},
++						"service":     "344-AIOS-Connect-service",
++						"rule":        "Host(`connect.aios.astrateam.net`)",
++						"priority":    100,
++						"tls":         map[string]interface{}{"certResolver": "file"},
++					},
++					"354-bastion-router": map[string]interface{}{
++						"entryPoints": []string{"websecure"},
++						"middlewares": []string{"badger", "354-headers-middleware"},
++						"service":     "354-bastion-service",
++						"rule":        "Host(`prod-f0f5.connect.aios.astrateam.net`)",
++						"priority":    120,
++						"tls":         map[string]interface{}{"certResolver": "file"},
++					},
++					"354-bastion-router-redirect": map[string]interface{}{
++						"entryPoints": []string{"web"},
++						"middlewares": []string{"redirect-to-https"},
++						"service":     "354-bastion-service",
++						"rule":        "Host(`prod-f0f5.connect.aios.astrateam.net`)",
++						"priority":    120,
++					},
++					"500-ha-app-router": map[string]interface{}{
++						"entryPoints": []string{"websecure"},
++						"middlewares": []string{"badger"},
++						"service":     "500-ha-app-service",
++						"rule":        "Host(`ha.astrateam.net`)",
++						"priority":    100,
++						"tls":         map[string]interface{}{"certResolver": "file"},
++					},
++					// Even if a peer payload had a -peer router, it must never be re-federated.
++					"999-loop-router-peer": map[string]interface{}{
++						"entryPoints": []string{"peer"},
++						"service":     "999-service",
++						"rule":        "Host(`loop.astrateam.net`)",
++					},
++				},
++			},
++		})
++	}))
++	defer peer2Srv.Close()
++
++	// Peer 3 (msk-tw-03): also owns multi-peer app (500).
++	peer3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.Header.Get("Authorization") != "Bearer "+token {
++			w.WriteHeader(http.StatusUnauthorized)
++			return
++		}
++		_ = json.NewEncoder(w).Encode(map[string]interface{}{
++			"http": map[string]interface{}{
++				"routers": map[string]interface{}{
++					"500-ha-app-router": map[string]interface{}{
++						"entryPoints": []string{"websecure"},
++						"middlewares": []string{"badger"},
++						"service":     "500-ha-app-service",
++						"rule":        "Host(`ha.astrateam.net`)",
++						"priority":    100,
++						"tls":         map[string]interface{}{"certResolver": "file"},
++					},
++				},
++			},
++		})
++	}))
++	defer peer3Srv.Close()
++
++	t.Setenv("PANGOLIN_CONFIG_TOKEN", token)
++	cp := NewConfigProxy(newTestDB(t), nil, localSrv.URL+"/api/v1")
++	peers, err := ParsePeerSources(
++		"msk-tw-02=" + peer2Srv.URL + "/api/v1|http://gerbil-traefik-s6_msk-tw-02:8081," +
++			"msk-tw-03=" + peer3Srv.URL + "/api/v1|http://gerbil-traefik-s6_msk-tw-03:8081",
++	)
++	if err != nil {
++		t.Fatalf("ParsePeerSources: %v", err)
++	}
++	cp.SetPeers(peers, "peer")
++
++	merged, err := cp.GetMergedConfig()
++	if err != nil {
++		t.Fatalf("GetMergedConfig: %v", err)
++	}
++
++	// 1. Local routers stay bound to their local wg0 services (never overridden by peers).
++	local344, ok := merged.HTTP.Routers["344-AIOS-Connect-router"].(*OrderedRouter)
++	if !ok || local344.Service != "344-AIOS-Connect-service" {
++		t.Fatalf("expected local 344 router to stay on local service, got %+v", local344)
++	}
++
++	// 2. Local websecure routers get plain-HTTP -peer ingress clones WITHOUT TLS.
++	macPeer, ok := merged.HTTP.Routers["352-macbook-router-peer"].(*OrderedRouter)
++	if !ok {
++		t.Fatalf("missing 352-macbook-router-peer")
++	}
++	if len(macPeer.EntryPoints) != 1 || macPeer.EntryPoints[0] != "peer" {
++		t.Fatalf("unexpected peer clone entryPoints: %v", macPeer.EntryPoints)
++	}
++	if macPeer.TLS != nil {
++		t.Fatalf("peer clone MUST NOT set TLS (plain HTTP overlay entrypoint), got %+v", macPeer.TLS)
++	}
++	if macPeer.Service != "352-macbook-service" {
++		t.Fatalf("peer clone service = %q, want 352-macbook-service", macPeer.Service)
++	}
++
++	// 3. Remote bastion (354) is federated on websecure -> peer-msk-tw-02 without duplicate middlewares.
++	bastion, ok := merged.HTTP.Routers["354-bastion-router"].(*OrderedRouter)
++	if !ok {
++		t.Fatalf("missing federated 354-bastion-router")
++	}
++	if len(bastion.EntryPoints) != 1 || bastion.EntryPoints[0] != "websecure" {
++		t.Fatalf("bastion entryPoints = %v, want [websecure]", bastion.EntryPoints)
++	}
++	if bastion.Service != "peer-msk-tw-02" {
++		t.Fatalf("bastion service = %q, want peer-msk-tw-02", bastion.Service)
++	}
++	if len(bastion.Middlewares) != 0 {
++		t.Fatalf("federated websecure router must leave per-resource middlewares to target peer, got %v", bastion.Middlewares)
++	}
++	if bastion.Priority != 120 || bastion.TLS == nil {
++		t.Fatalf("bastion priority/TLS not preserved: prio=%d tls=%+v", bastion.Priority, bastion.TLS)
++	}
++	if _, hasPeerCloneOfRemote := merged.HTTP.Routers["354-bastion-router-peer"]; hasPeerCloneOfRemote {
++		t.Fatalf("remote router MUST NOT be exposed on peer entrypoint (loop hazard)")
++	}
++	if _, has999 := merged.HTTP.Routers["999-loop-router-peer"]; has999 {
++		t.Fatalf("-peer routers from remote payload must be ignored")
++	}
++
++	// 4. Remote HTTP redirect router is also federated cleanly.
++	bastionRedir, ok := merged.HTTP.Routers["354-bastion-router-redirect"].(*OrderedRouter)
++	if !ok || bastionRedir.Service != "peer-msk-tw-02" || len(bastionRedir.Middlewares) != 1 || bastionRedir.Middlewares[0] != "redirect-to-https" {
++		t.Fatalf("unexpected bastion redirect router: %+v", bastionRedir)
++	}
++
++	// 5. Multi-peer resource (500) load-balances across both peers that host it.
++	haApp, ok := merged.HTTP.Routers["500-ha-app-router"].(*OrderedRouter)
++	if !ok || haApp.Service != "peer-msk-tw-02--msk-tw-03" {
++		t.Fatalf("unexpected multi-peer router: %+v", haApp)
++	}
++	multiSvcRaw, ok := merged.HTTP.Services["peer-msk-tw-02--msk-tw-03"].(map[string]interface{})
++	if !ok {
++		t.Fatalf("missing peer-msk-tw-02--msk-tw-03 service")
++	}
++	lb := multiSvcRaw["loadBalancer"].(map[string]interface{})
++	servers := lb["servers"].([]map[string]interface{})
++	if len(servers) != 2 ||
++		servers[0]["url"] != "http://gerbil-traefik-s6_msk-tw-02:8081" ||
++		servers[1]["url"] != "http://gerbil-traefik-s6_msk-tw-03:8081" {
++		t.Fatalf("unexpected multi-peer servers: %+v", servers)
++	}
++
++	// 6. Verify serialized Traefik HTTP provider JSON omits tls on -peer clones.
++	wireBytes, err := json.Marshal(merged)
++	if err != nil {
++		t.Fatalf("json.Marshal(merged): %v", err)
++	}
++	var wire map[string]map[string]map[string]map[string]interface{}
++	if err := json.Unmarshal(wireBytes, &wire); err != nil {
++		t.Fatalf("json.Unmarshal(wireBytes): %v", err)
++	}
++	if _, hasTLS := wire["http"]["routers"]["352-macbook-router-peer"]["tls"]; hasTLS {
++		t.Fatalf("serialized 352-macbook-router-peer must omit tls key, got: %v", wire["http"]["routers"]["352-macbook-router-peer"])
++	}
++	if _, hasTLS := wire["http"]["routers"]["354-bastion-router"]["tls"]; !hasTLS {
++		t.Fatalf("serialized 354-bastion-router must include tls key, got: %v", wire["http"]["routers"]["354-bastion-router"])
++	}
++
++	// 7. Stale snapshot resilience: if peer 2 transiently returns 502, bastion stays routed.
++	peer2Fail.Store(true)
++	cp.InvalidateCache()
++	mergedDuringOutage, err := cp.GetMergedConfig()
++	if err != nil {
++		t.Fatalf("GetMergedConfig during peer outage: %v", err)
++	}
++	if _, stillPresent := mergedDuringOutage.HTTP.Routers["354-bastion-router"]; !stillPresent {
++		t.Fatalf("expected stale peer cache to preserve 354-bastion-router during transient peer restart")
++	}
++}
