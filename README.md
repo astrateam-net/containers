@@ -37,6 +37,7 @@ Images are built for `linux/amd64` and `linux/arm64`, versioned with semver tags
 | [pangolin](apps/pangolin/) | `ghcr.io/astrateam-net/pangolin` | `1.28.3` |
 | [postgres-pgbackrest](apps/postgres-pgbackrest/) | `ghcr.io/astrateam-net/postgres-pgbackrest` | `17.8.0` |
 | [postiz](apps/postiz/) | `ghcr.io/astrateam-net/postiz` | `v2.26.1` |
+| [sourcemeta-one-apicurio](apps/sourcemeta-one-apicurio/) | `ghcr.io/astrateam-net/sourcemeta-one-apicurio` | `8.0.0` |
 | [vlmcsd](apps/vlmcsd/) | `ghcr.io/astrateam-net/vlmcsd` | `svn1113` |
 | [xtrabackup](apps/xtrabackup/) | `ghcr.io/astrateam-net/xtrabackup` | `9.7.2-3.1` |
 
