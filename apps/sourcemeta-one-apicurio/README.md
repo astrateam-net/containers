@@ -25,9 +25,8 @@ An embedded Python 3 supervisor (`apicurio-one-sync`, stdlib only) polls Apicuri
 | `APICURIO_API_KEY` / `APICURIO_API_KEY_FILE` | `""` | Optional read-only API key for discovering labeled schemas in private groups |
 | `APICURIO_AUTH_HEADER` | `X-Api-Key` | Header used to send `APICURIO_API_KEY` |
 | `APICURIO_AUTH_SCHEME` | `""` | Optional auth scheme prefix (e.g. `Bearer`) |
-| `PUBLIC_GROUPS` | `aios,metis` | Comma-separated groups always published to the catalog |
-| `VISIBILITY_LABEL_KEY` | `visibility` | Apicurio label key that marks a group or artifact as public |
-| `VISIBILITY_LABEL_VALUE` | `public` | Apicurio label value that marks a group or artifact as public |
+| `PUBLIC_LABELS` | `visibility=public,public=true,public` | Comma-separated label selectors (`key=value` or bare `key`) that mark groups or artifacts as public |
+| `PUBLIC_GROUPS` | `""` | Optional comma-separated group IDs always published regardless of labels |
 | `EXCLUDED_ARTIFACTS` | `index` | Comma-separated artifact IDs skipped during schema indexing |
 | `ARTIFACT_TYPES` | `JSON,OPENAPI` | Comma-separated Apicurio artifact types ingested |
 | `BRANCH_PATTERN` | `^v[0-9]+$` | Regex for published branches (falls back to `latest` if none match) |
