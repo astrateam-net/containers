@@ -280,6 +280,54 @@ class TestApicurioOneSync(unittest.TestCase):
             "https://schemas.astrateam.net/aios/v1/aios-flow.json?bundle=1",
         )
         self.assertEqual(entries[1]["portalUrl"], "https://schemas.astrateam.net/misc/simple")
+        self.assertNotIn("docsUrl", entries[0])
+
+        openapi_docs = [
+            mod.SchemaDocument(
+                group_id="playground",
+                artifact_id="payments-api",
+                branch="v1",
+                artifact_type="OPENAPI",
+                relative_path="v1/payments-api.json",
+                content=b'{"openapi":"3.0.3"}',
+            )
+        ]
+        openapi_entries = mod.build_catalog_entries(
+            "https://schemas.astrateam.net", openapi_docs
+        )
+        self.assertEqual(
+            openapi_entries[0]["docsUrl"],
+            "https://schemas.astrateam.net/docs/playground/v1/payments-api",
+        )
+
+    def test_scalar_docs_rendering_and_path_validation(self) -> None:
+        self.assertTrue(mod.is_valid_doc_path("/playground/v1/payments-api"))
+        self.assertTrue(mod.is_valid_doc_path("/metis/payments-api"))
+        self.assertFalse(mod.is_valid_doc_path("/self/v1/api/search"))
+        self.assertFalse(mod.is_valid_doc_path("/../etc/passwd"))
+        self.assertFalse(mod.is_valid_doc_path("/onlyone"))
+
+        embedded_html = mod.render_scalar_docs_html(
+            self.config, "/playground/v1/payments-api", embedded=True
+        )
+        self.assertIn('/assets/scalar.js', embedded_html)
+        self.assertIn('"forceDarkModeState": "light"', embedded_html)
+        self.assertIn('"hideDarkModeToggle": true', embedded_html)
+        self.assertIn(
+            '"url": "/playground/v1/payments-api.json?bundle=1"', embedded_html
+        )
+        self.assertNotIn("<header", embedded_html)
+
+        standalone_html = mod.render_scalar_docs_html(
+            self.config, "/playground/v1/payments-api", embedded=False
+        )
+        self.assertIn("<header", standalone_html)
+        self.assertIn("Back to Schema", standalone_html)
+        self.assertIn('"hideDarkModeToggle": false', standalone_html)
+
+        head = mod.build_html_head(self.config)
+        self.assertIn("API Reference", head)
+        self.assertIn("Fullscreen Docs", head)
 
     def test_prometheus_metrics_output(self) -> None:
         state = mod.SyncState(

@@ -5,6 +5,11 @@ variable "VERSION" {
   default = "8.0.0"
 }
 
+variable "SCALAR_VERSION" {
+  // renovate: datasource=npm depName=@scalar/api-reference
+  default = "1.89.0"
+}
+
 variable "SOURCE" {
   default = "https://github.com/sourcemeta/one"
 }
@@ -16,7 +21,8 @@ group "default" {
 target "image" {
   inherits = ["docker-metadata-action"]
   args = {
-    VERSION = "${VERSION}"
+    VERSION        = "${VERSION}"
+    SCALAR_VERSION = "${SCALAR_VERSION}"
   }
   labels = {
     "org.opencontainers.image.source" = "${SOURCE}"

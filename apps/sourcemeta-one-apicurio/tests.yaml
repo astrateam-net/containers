@@ -30,3 +30,7 @@ fileExistenceTests:
     path: /usr/local/bin/apicurio-one-sync
     shouldExist: true
     permissions: "-rwxr-xr-x"
+
+  - name: "self-hosted Scalar standalone bundle exists"
+    path: /usr/local/share/scalar/standalone.js
+    shouldExist: true

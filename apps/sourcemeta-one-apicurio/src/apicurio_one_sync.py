@@ -16,6 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
+import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
@@ -209,6 +210,9 @@ class Config:
     brand_logo_svg_data_uri: str = ""
     favicon_data_uri: str = ""
     html_head_extra: str = ""
+    scalar_enabled: bool = True
+    scalar_theme: str = "default"
+    scalar_bundle_path: Path = Path("/usr/local/share/scalar/standalone.js")
     sync_interval_seconds: float = 15.0
     http_timeout_seconds: float = 15.0
     http_retries: int = 3
@@ -308,6 +312,17 @@ class Config:
             ).strip(),
             favicon_data_uri=os.environ.get("FAVICON_DATA_URI", "").strip(),
             html_head_extra=os.environ.get("HTML_HEAD", "").strip(),
+            scalar_enabled=_parse_bool(
+                os.environ.get("SCALAR_ENABLED", "true")
+            ),
+            scalar_theme=os.environ.get("SCALAR_THEME", "default").strip()
+            or "default",
+            scalar_bundle_path=Path(
+                os.environ.get(
+                    "SCALAR_BUNDLE_PATH",
+                    "/usr/local/share/scalar/standalone.js",
+                )
+            ),
             sync_interval_seconds=float(
                 os.environ.get("SYNC_INTERVAL_SECONDS", "15")
             ),
@@ -872,6 +887,9 @@ def build_html_head(config: Config) -> str:
             "}});});"
         )
 
+    if config.scalar_enabled:
+        js_lines.append(_build_scalar_tabs_script())
+
     parts: list[str] = []
     if css_rules:
         parts.append(f"<style>{''.join(css_rules)}</style>")
@@ -880,6 +898,227 @@ def build_html_head(config: Config) -> str:
     if config.html_head_extra:
         parts.append(config.html_head_extra)
     return "".join(parts)
+
+
+_VALID_DOC_PATH_RE = re.compile(
+    r"^/[a-zA-Z0-9._-]+(?:/[a-zA-Z0-9._-]+){1,3}$"
+)
+
+
+def is_valid_doc_path(doc_path: str) -> bool:
+    """Validates a portal document path for Scalar API Reference rendering.
+
+    Args:
+        doc_path: Normalized path such as ``"/playground/v1/payments-api"``.
+
+    Returns:
+        True if the path is well-formed and does not reference ``/self/``.
+    """
+    if not _VALID_DOC_PATH_RE.match(doc_path):
+        return False
+    if doc_path.startswith("/self/") or doc_path == "/self":
+        return False
+    segments = doc_path.strip("/").split("/")
+    return all(seg not in ("", ".", "..") for seg in segments)
+
+
+def _build_scalar_tabs_script() -> str:
+    """Returns client-side JS that integrates Scalar into OpenAPI pages."""
+    return (
+        "document.addEventListener('DOMContentLoaded',function(){"
+        "var getBtn=Array.prototype.find.call("
+        "document.querySelectorAll('a.btn'),function(a){"
+        "return a.textContent&&a.textContent.trim()==='Get OpenAPI';});"
+        "var tabGroup=document.querySelector("
+        "'[data-sourcemeta-ui-tab-group=\"details\"]');"
+        "if(!getBtn||!tabGroup)return;"
+        "var href=getBtn.getAttribute('href')||'';"
+        "var docPath=href.replace(/\\.json(\\?.*)?$/,'');"
+        "if(!docPath||docPath.charAt(0)!=='/')return;"
+        "if(getBtn.parentElement&&!document.getElementById('scalar-fs-btn')){"
+        "var fs=document.createElement('a');"
+        "fs.id='scalar-fs-btn';"
+        "fs.href='/docs'+docPath;"
+        "fs.target='_blank';fs.rel='noopener noreferrer';"
+        "fs.className='btn btn-outline-dark ms-2 d-inline-flex "
+        "align-items-center align-middle gap-2';"
+        "fs.setAttribute('role','button');"
+        "fs.innerHTML='<svg viewBox=\"0 0 16 16\" width=\"13\" height=\"13\" "
+        "fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\" "
+        "stroke-linecap=\"round\" stroke-linejoin=\"round\" "
+        "aria-hidden=\"true\"><path d=\"M6 2.5H2.5V6\"/><path "
+        "d=\"M10 2.5h3.5V6\"/><path d=\"M13.5 10v3.5H10\"/>"
+        "<path d=\"M2.5 10v3.5H6\"/></svg><span>Fullscreen Docs</span>';"
+        "getBtn.parentElement.appendChild(fs);}"
+        "var nav=tabGroup.querySelector('ul.nav.nav-tabs');"
+        "if(!nav)return;"
+        "function makeTab(id,label){"
+        "var li=document.createElement('li');li.className='nav-item';"
+        "var b=document.createElement('button');b.className='nav-link';"
+        "b.type='button';b.setAttribute('role','tab');"
+        "b.setAttribute('data-sourcemeta-ui-tab-target',id);"
+        "var sp=document.createElement('span');sp.textContent=label;"
+        "b.appendChild(sp);li.appendChild(b);return li;}"
+        "var srcLi=makeTab('source','Source');"
+        "var refLi=makeTab('reference','API Reference');"
+        "nav.insertBefore(srcLi,nav.firstChild);"
+        "nav.insertBefore(refLi,nav.firstChild);"
+        "var refPane=document.createElement('div');"
+        "refPane.setAttribute('data-sourcemeta-ui-tab-id','reference');"
+        "refPane.className='d-none';"
+        "var iframe=document.createElement('iframe');"
+        "iframe.src='/docs'+docPath+'?embed=1';"
+        "iframe.title='API Reference';"
+        "iframe.loading='eager';"
+        "iframe.style.cssText='width:100%;height:78vh;min-height:680px;"
+        "border:1px solid #dee2e6;border-radius:6px;background:#ffffff;"
+        "display:block;';"
+        "refPane.appendChild(iframe);"
+        "var srcPane=document.createElement('div');"
+        "srcPane.setAttribute('data-sourcemeta-ui-tab-id','source');"
+        "srcPane.className='d-none';"
+        "var schemaEl=document.getElementById('schema');"
+        "if(schemaEl){schemaEl.style.maxHeight='72vh';"
+        "srcPane.appendChild(schemaEl);}"
+        "var firstPane=tabGroup.querySelector('[data-sourcemeta-ui-tab-id]');"
+        "tabGroup.insertBefore(srcPane,firstPane);"
+        "tabGroup.insertBefore(refPane,firstPane);"
+        "var btns=tabGroup.querySelectorAll('[data-sourcemeta-ui-tab-target]');"
+        "var panes=tabGroup.querySelectorAll('[data-sourcemeta-ui-tab-id]');"
+        "function activate(id,pushUrl){"
+        "btns.forEach(function(b){"
+        "b.classList.toggle('active',"
+        "b.getAttribute('data-sourcemeta-ui-tab-target')===id);});"
+        "panes.forEach(function(p){"
+        "p.classList.toggle('d-none',"
+        "p.getAttribute('data-sourcemeta-ui-tab-id')!==id);});"
+        "if(pushUrl){var u=new URL(window.location);"
+        "u.searchParams.set('tab',id);"
+        "window.history.replaceState({},'',u);}}"
+        "btns.forEach(function(b){b.addEventListener('click',function(){"
+        "activate(b.getAttribute('data-sourcemeta-ui-tab-target'),true);});});"
+        "tabGroup.querySelectorAll('[data-sourcemeta-ui-editor-highlight]')"
+        ".forEach(function(el){el.addEventListener('click',function(){"
+        "activate('source',true);});});"
+        "var reqTab=new URL(window.location).searchParams.get('tab');"
+        "var validTab=Array.prototype.some.call(btns,function(b){"
+        "return b.getAttribute('data-sourcemeta-ui-tab-target')===reqTab;});"
+        "activate(validTab?reqTab:'reference',false);});"
+    )
+
+
+def render_scalar_docs_html(
+    config: Config, doc_path: str, embedded: bool = False
+) -> str:
+    """Renders the self-hosted Scalar API Reference HTML page for an OpenAPI spec.
+
+    Args:
+        config: Runtime configuration with branding and Scalar theme settings.
+        doc_path: Portal path such as ``"/playground/v1/payments-api"``.
+        embedded: If True, omits the top bar and locks light mode for seamless
+            embedding inside Sourcemeta One's white page.
+
+    Returns:
+        Complete HTML5 document string.
+    """
+    spec_url = f"{doc_path}.json?bundle=1"
+    title = f"{doc_path.strip('/')} · {config.site_name} API Reference"
+    escaped_title = html.escape(title)
+    escaped_doc_path = html.escape(doc_path)
+    escaped_spec_url = html.escape(spec_url)
+    escaped_site = html.escape(config.site_name)
+
+    favicon_tag = ""
+    if config.favicon_data_uri:
+        favicon_tag = (
+            '<link rel="icon" type="image/svg+xml" '
+            f'href="{html.escape(config.favicon_data_uri)}">'
+        )
+
+    scalar_opts: dict[str, Any] = {
+        "url": spec_url,
+        "theme": config.scalar_theme,
+        "darkMode": False,
+        "showSidebar": True,
+        "hideClientButton": False,
+        "defaultOpenAllTags": True,
+    }
+    header_html = ""
+    header_css = ""
+    if embedded:
+        scalar_opts["forceDarkModeState"] = "light"
+        scalar_opts["hideDarkModeToggle"] = True
+    else:
+        scalar_opts["hideDarkModeToggle"] = False
+        scalar_opts["customCss"] = ":root { --scalar-header-height: 48px; }"
+        logo_img = ""
+        if config.brand_logo_svg_data_uri:
+            logo_img = (
+                f'<img src="{html.escape(config.brand_logo_svg_data_uri)}" '
+                'alt="" width="20" height="20" style="display:block;">'
+            )
+        registry_link = ""
+        if config.action_title and config.action_url:
+            registry_link = (
+                f'<a class="at-btn at-btn-dark" '
+                f'href="{html.escape(config.action_url)}">'
+                f"{html.escape(config.action_title)}</a>"
+            )
+        header_css = (
+            ".at-bar{position:sticky;top:0;z-index:100;height:48px;"
+            "padding:0 20px;background:#ffffff;border-bottom:1px solid #e2e8f0;"
+            "display:flex;align-items:center;justify-content:space-between;"
+            "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;"
+            "font-size:14px;}"
+            ".at-left,.at-right{display:flex;align-items:center;gap:12px;}"
+            ".at-brand{display:inline-flex;align-items:center;gap:8px;"
+            "color:#0f172a;text-decoration:none;font-weight:600;}"
+            ".at-sep{color:#cbd5e1;}"
+            ".at-link{color:#475569;text-decoration:none;font-weight:500;}"
+            ".at-link:hover{color:#0f172a;}"
+            ".at-btn{display:inline-flex;align-items:center;padding:5px 10px;"
+            "border-radius:6px;text-decoration:none;font-size:13px;"
+            "font-weight:500;border:1px solid #cbd5e1;color:#0f172a;"
+            "background:#ffffff;}"
+            ".at-btn:hover{background:#f8fafc;}"
+            ".at-btn-dark{background:#111827;border-color:#111827;"
+            "color:#ffffff;}"
+            ".at-btn-dark:hover{background:#1f2937;}"
+        )
+        header_html = (
+            '<header class="at-bar">'
+            '<div class="at-left">'
+            f'<a class="at-brand" href="/">{logo_img}'
+            f"<span>{escaped_site}</span></a>"
+            '<span class="at-sep">/</span>'
+            f'<a class="at-link" href="{escaped_doc_path}">'
+            "&larr; Back to Schema</a>"
+            "</div>"
+            '<div class="at-right">'
+            f'<a class="at-btn" href="{escaped_spec_url}">OpenAPI JSON</a>'
+            f"{registry_link}"
+            "</div>"
+            "</header>"
+        )
+
+    opts_json = json.dumps(scalar_opts, ensure_ascii=False)
+    return (
+        "<!doctype html>"
+        '<html lang="en"><head>'
+        '<meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        f"<title>{escaped_title}</title>"
+        f"{favicon_tag}"
+        f"<style>html,body{{margin:0;padding:0;background:#ffffff;}}"
+        f"{header_css}</style>"
+        "</head><body>"
+        f"{header_html}"
+        '<div id="scalar-app"></div>'
+        '<script src="/assets/scalar.js"></script>'
+        f"<script>Scalar.createApiReference('#scalar-app',{opts_json});"
+        "</script>"
+        "</body></html>"
+    )
 
 
 def build_one_config(
@@ -1258,18 +1497,19 @@ def build_catalog_entries(
             portal_path = f"/{doc.group_id}/{doc.artifact_id}"
         else:
             portal_path = f"/{doc.group_id}/{doc.branch}/{doc.artifact_id}"
-        entries.append(
-            {
-                "collection": doc.group_id,
-                "artifact": doc.artifact_id,
-                "branch": doc.branch,
-                "artifactType": doc.artifact_type,
-                "path": portal_path,
-                "portalUrl": f"{public_url}{portal_path}",
-                "schemaUrl": f"{public_url}/{doc.group_id}/{doc.relative_path}",
-                "bundleUrl": f"{public_url}{portal_path}.json?bundle=1",
-            }
-        )
+        entry: dict[str, str] = {
+            "collection": doc.group_id,
+            "artifact": doc.artifact_id,
+            "branch": doc.branch,
+            "artifactType": doc.artifact_type,
+            "path": portal_path,
+            "portalUrl": f"{public_url}{portal_path}",
+            "schemaUrl": f"{public_url}/{doc.group_id}/{doc.relative_path}",
+            "bundleUrl": f"{public_url}{portal_path}.json?bundle=1",
+        }
+        if doc.artifact_type == "OPENAPI":
+            entry["docsUrl"] = f"{public_url}/docs{portal_path}"
+        entries.append(entry)
     return entries
 
 
@@ -1433,6 +1673,18 @@ def make_admin_server(controller: SyncController) -> ThreadingHTTPServer:
         Bound ``ThreadingHTTPServer`` ready for ``serve_forever()``.
     """
 
+    scalar_bundle_cache: bytes | None = None
+    scalar_bundle_lock = threading.Lock()
+
+    def _load_scalar_bundle() -> bytes | None:
+        nonlocal scalar_bundle_cache
+        with scalar_bundle_lock:
+            if scalar_bundle_cache is None:
+                path = controller.config.scalar_bundle_path
+                if path.is_file():
+                    scalar_bundle_cache = path.read_bytes()
+            return scalar_bundle_cache
+
     class AdminHandler(BaseHTTPRequestHandler):
         """HTTP handler for ``/healthz``, ``/readyz``, ``/status``, ``/metrics``."""
 
@@ -1471,6 +1723,63 @@ def make_admin_server(controller: SyncController) -> ThreadingHTTPServer:
                     + b"\n"
                 )
                 self._send(code, "application/json", body)
+                return
+            if path == "/assets/scalar.js":
+                bundle = _load_scalar_bundle()
+                if bundle is None:
+                    self._send(
+                        404,
+                        "application/json",
+                        b'{"error":"scalar_bundle_missing"}\n',
+                    )
+                    return
+                self._send(
+                    200,
+                    "application/javascript; charset=utf-8",
+                    bundle,
+                    extra_headers={"Cache-Control": "public, max-age=86400"},
+                )
+                return
+            if path.startswith("/docs/"):
+                if not controller.config.scalar_enabled:
+                    self._send(
+                        404,
+                        "application/json",
+                        b'{"error":"scalar_disabled"}\n',
+                    )
+                    return
+                doc_path = "/" + path[len("/docs/") :].strip("/")
+                if not is_valid_doc_path(doc_path):
+                    self._send(
+                        400,
+                        "application/json",
+                        b'{"error":"invalid_doc_path"}\n',
+                    )
+                    return
+                with controller.state.lock:
+                    known_paths = {
+                        e["path"]
+                        for e in controller.state.catalog_entries
+                        if e.get("artifactType") == "OPENAPI"
+                    }
+                if doc_path not in known_paths:
+                    self._send(
+                        404,
+                        "application/json",
+                        b'{"error":"openapi_not_found"}\n',
+                    )
+                    return
+                params = urllib.parse.parse_qs(parsed.query)
+                embedded = params.get("embed", [""])[0] in ("1", "true")
+                page = render_scalar_docs_html(
+                    controller.config, doc_path, embedded=embedded
+                ).encode("utf-8")
+                self._send(
+                    200,
+                    "text/html; charset=utf-8",
+                    page,
+                    extra_headers={"Cache-Control": "public, max-age=60"},
+                )
                 return
             if path == "/search-proxy":
                 status, ctype, body = proxy_filtered_search(
