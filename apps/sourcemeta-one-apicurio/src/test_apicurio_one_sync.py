@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Unit tests for apicurio_one_sync."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import apicurio_one_sync as mod
+
+
+class FakeApicurioClient:
+    def __init__(
+        self,
+        groups: list[mod.GroupMetadata],
+        group_artifacts: dict[str, list[dict]],
+        labeled_artifacts: list[dict],
+        branches: dict[tuple[str, str], list[str]],
+        contents: dict[tuple[str, str, str], bytes],
+    ) -> None:
+        self._groups = groups
+        self._group_artifacts = group_artifacts
+        self._labeled_artifacts = labeled_artifacts
+        self._branches = branches
+        self._contents = contents
+
+    def list_groups(self) -> list[mod.GroupMetadata]:
+        return list(self._groups)
+
+    def get_group(self, group_id: str) -> mod.GroupMetadata | None:
+        for g in self._groups:
+            if g.group_id == group_id:
+                return g
+        return None
+
+    def list_group_artifacts(self, group_id: str) -> list[dict]:
+        return list(self._group_artifacts.get(group_id, []))
+
+    def search_artifacts_by_label(self, key: str, value: str) -> list[dict]:
+        return list(self._labeled_artifacts)
+
+    def list_branches(self, group_id: str, artifact_id: str) -> list[str]:
+        return list(self._branches.get((group_id, artifact_id), []))
+
+    def fetch_branch_content(self, group_id: str, artifact_id: str, branch: str) -> bytes:
+        return self._contents[(group_id, artifact_id, branch)]
+
+
+class TestApicurioOneSync(unittest.TestCase):
+    def setUp(self) -> None:
+        self.logger = mod.setup_logging("CRITICAL")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.config = mod.Config(
+            apicurio_url="http://apicurio:8080",
+            public_url="https://schemas.astrateam.net",
+            public_groups=("aios", "metis"),
+            work_dir=Path(self.tmp.name),
+            action_title="Registry",
+            action_url="https://registry.astrateam.net",
+        )
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_discover_public_groups_and_visibility_labels(self) -> None:
+        schema_metis = json.dumps(
+            {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$id": "https://schemas.astrateam.net/metis/v1/bank-template.schema.json",
+                "type": "object",
+            }
+        ).encode()
+        schema_labeled = json.dumps(
+            {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$id": "https://foreign.example.com/order.json",
+                "type": "object",
+            }
+        ).encode()
+
+        client = FakeApicurioClient(
+            groups=[
+                mod.GroupMetadata("metis", "Metis schemas"),
+                mod.GroupMetadata("private-team", "Private", {"visibility": "private"}),
+                mod.GroupMetadata("public-extra", "Extra public", {"visibility": "public"}),
+            ],
+            group_artifacts={
+                "metis": [
+                    {"artifactId": "bank-template", "artifactType": "JSON"},
+                    {"artifactId": "index", "artifactType": "JSON"},
+                ],
+                "public-extra": [
+                    {"artifactId": "extra-doc", "artifactType": "JSON"},
+                ],
+            },
+            labeled_artifacts=[
+                {"groupId": "private-team", "artifactId": "shared-order", "artifactType": "JSON"},
+            ],
+            branches={
+                ("metis", "bank-template"): ["v1", "1.x", "latest"],
+                ("public-extra", "extra-doc"): ["latest"],
+                ("private-team", "shared-order"): ["v1", "latest"],
+            },
+            contents={
+                ("metis", "bank-template", "v1"): schema_metis,
+                ("public-extra", "extra-doc", "latest"): schema_metis,
+                ("private-team", "shared-order", "v1"): schema_labeled,
+            },
+        )
+
+        groups, docs = mod.discover_public_schemas(client, self.config, self.logger)
+        self.assertEqual(sorted(groups), ["metis", "private-team", "public-extra"])
+        paths = [(d.group_id, d.relative_path) for d in docs]
+        self.assertEqual(
+            paths,
+            [
+                ("metis", "v1/bank-template.schema.json"),
+                ("private-team", "v1/shared-order.schema.json"),
+                ("public-extra", "extra-doc.schema.json"),
+            ],
+        )
+
+        # Foreign $id must be rebased under public_url/group_id/relative_path
+        rebased = json.loads(docs[1].content.decode())
+        self.assertEqual(
+            rebased["$id"],
+            "https://schemas.astrateam.net/private-team/v1/shared-order.schema.json",
+        )
+        # Matching $id must be preserved byte-for-byte
+        self.assertEqual(docs[0].content, schema_metis)
+
+    def test_build_one_config_and_hash_stability(self) -> None:
+        groups = {"metis": mod.GroupMetadata("metis", "Metis memory schemas")}
+        docs = [
+            mod.SchemaDocument(
+                group_id="metis",
+                artifact_id="bank-template",
+                branch="v1",
+                artifact_type="JSON",
+                relative_path="v1/bank-template.schema.json",
+                content=b'{"type":"object"}',
+            )
+        ]
+        one_cfg = mod.build_one_config(self.config, groups)
+        self.assertEqual(one_cfg["url"], "https://schemas.astrateam.net")
+        self.assertEqual(one_cfg["html"]["action"]["url"], "https://registry.astrateam.net")
+        self.assertIn("custom-brand-footer", one_cfg["html"]["head"])
+        self.assertEqual(one_cfg["contents"]["metis"]["baseUri"], "https://schemas.astrateam.net/metis")
+        h1 = mod.compute_snapshot_hash(one_cfg, docs)
+        h2 = mod.compute_snapshot_hash(one_cfg, docs)
+        self.assertEqual(h1, h2)
+
+    def test_sync_controller_fail_safe_on_index_error(self) -> None:
+        client = FakeApicurioClient(
+            groups=[mod.GroupMetadata("metis", "Metis")],
+            group_artifacts={"metis": [{"artifactId": "a", "artifactType": "JSON"}]},
+            labeled_artifacts=[],
+            branches={("metis", "a"): ["v1"]},
+            contents={("metis", "a", "v1"): b'{"type":"object"}'},
+        )
+        supervisor = MagicMock()
+        supervisor.is_healthy.return_value = True
+        supervisor.next_slot_dir.return_value = ("slot-a", Path(self.tmp.name) / "output" / "slot-a")
+        supervisor.run_index.side_effect = RuntimeError("bad schema")
+
+        state = mod.SyncState(snapshot_sha256="oldhash")
+        ctrl = mod.SyncController(self.config, client, supervisor, state, self.logger)
+        changed = ctrl.sync_once(force=True)
+        self.assertFalse(changed)
+        self.assertEqual(state.snapshot_sha256, "oldhash")
+        self.assertEqual(state.sync_errors_total, 1)
+        self.assertIn("bad schema", state.last_error or "")
+        supervisor.switch_to.assert_not_called()
+
+    def test_prometheus_metrics_output(self) -> None:
+        state = mod.SyncState(
+            collections=["aios", "metis"],
+            schemas=["metis/v1/bank-template.schema.json"],
+            sync_runs_total=5,
+            sync_errors_total=1,
+            reloads_total=2,
+            last_index_duration_seconds=0.125,
+            last_success_at=1700000000.0,
+        )
+        text = mod.format_metrics(state, server_up=True)
+        self.assertIn("apicurio_one_sync_schemas 1", text)
+        self.assertIn("apicurio_one_sync_collections 2", text)
+        self.assertIn("apicurio_one_sync_server_up 1", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
