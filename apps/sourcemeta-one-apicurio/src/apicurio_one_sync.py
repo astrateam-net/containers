@@ -1,12 +1,26 @@
 #!/usr/bin/env python3
-"""Sync public schemas from Apicurio Registry v3 into Sourcemeta One."""
+"""Synchronizes public schemas from Apicurio Registry v3 into Sourcemeta One.
+
+This supervisor polls Apicurio Registry v3 over REST, discovers groups and
+artifacts matching configurable label selectors (`PUBLIC_LABELS`) and optional
+explicit groups (`PUBLIC_GROUPS`), writes a Sourcemeta One workspace, indexes
+it atomically with `/usr/bin/sourcemeta-one-index`, and supervises
+`/usr/bin/sourcemeta-one-server` with fail-safe rollback on indexing errors.
+
+An internal admin HTTP server exposes `/healthz`, `/readyz`, `/status`,
+`/metrics` (Prometheus exposition format), and `POST /reload`.
+"""
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
 import os
+from pathlib import Path
 import re
 import shutil
 import signal
@@ -14,20 +28,28 @@ import subprocess
 import sys
 import threading
 import time
+from typing import Any
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
-from typing import Any
 
 
 class JsonFormatter(logging.Formatter):
+    """Formats log records as single-line JSON objects for log aggregation."""
+
     def format(self, record: logging.LogRecord) -> str:
+        """Serializes a log record into compact JSON.
+
+        Args:
+            record: The log record produced by the logging subsystem.
+
+        Returns:
+            A single-line JSON string.
+        """
         payload: dict[str, Any] = {
-            "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+            "ts": datetime.now(timezone.utc).isoformat(
+                timespec="milliseconds"
+            ),
             "level": record.levelname,
             "logger": record.name,
             "msg": record.getMessage(),
@@ -41,6 +63,14 @@ class JsonFormatter(logging.Formatter):
 
 
 def setup_logging(level: str) -> logging.Logger:
+    """Configures structured JSON logging to stdout.
+
+    Args:
+        level: Logging level name (for example, ``"INFO"`` or ``"DEBUG"``).
+
+    Returns:
+        Configured logger instance.
+    """
     logger = logging.getLogger("apicurio-one-sync")
     logger.handlers.clear()
     handler = logging.StreamHandler(sys.stdout)
@@ -51,24 +81,117 @@ def setup_logging(level: str) -> logging.Logger:
     return logger
 
 
-def log_event(logger: logging.Logger, level: int, msg: str, **fields: Any) -> None:
+def log_event(
+    logger: logging.Logger, level: int, msg: str, **fields: Any
+) -> None:
+    """Emits a structured log event with additional JSON fields.
+
+    Args:
+        logger: Target logger.
+        level: Numeric logging level (for example, ``logging.INFO``).
+        msg: Short machine-readable event name.
+        **fields: Additional key-value pairs attached to the JSON log entry.
+    """
     logger.log(level, msg, extra={"extra_fields": fields})
 
 
 def _parse_csv(raw: str) -> tuple[str, ...]:
+    """Splits a comma-separated string into trimmed non-empty tokens."""
     return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+
+def _parse_bool(raw: str) -> bool:
+    """Parses a common boolean environment string."""
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+@dataclass(frozen=True)
+class LabelSelector:
+    """Matches an Apicurio group or artifact label dictionary.
+
+    Attributes:
+        key: Label key to match.
+        value: Required label value, or ``None`` to match any value for ``key``.
+    """
+
+    key: str
+    value: str | None = None
+
+    def matches(self, labels: dict[str, str]) -> bool:
+        """Checks whether ``labels`` satisfies this selector.
+
+        Args:
+            labels: Mapping of Apicurio label keys to values.
+
+        Returns:
+            True if the label selector matches, False otherwise.
+        """
+        if self.key not in labels:
+            return False
+        if self.value is None:
+            return True
+        return labels[self.key] == self.value
+
+    def to_query_param(self) -> str:
+        """Formats this selector for Apicurio v3 ``labels`` query parameters.
+
+        Returns:
+            ``"key:value"`` when a value is pinned, otherwise ``"key"``.
+        """
+        if self.value is None:
+            return self.key
+        return f"{self.key}:{self.value}"
+
+    def __str__(self) -> str:
+        if self.value is None:
+            return self.key
+        return f"{self.key}={self.value}"
+
+
+def parse_label_selectors(raw: str) -> tuple[LabelSelector, ...]:
+    """Parses comma-separated label selectors (``key=value`` or bare ``key``).
+
+    Args:
+        raw: Comma-separated selector list, such as
+            ``"visibility=public,public=true,public"``.
+
+    Returns:
+        Tuple of parsed ``LabelSelector`` objects.
+    """
+    selectors: list[LabelSelector] = []
+    for token in _parse_csv(raw):
+        if "=" in token:
+            key, val = token.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if key:
+                selectors.append(LabelSelector(key=key, value=val))
+        elif ":" in token:
+            key, val = token.split(":", 1)
+            key = key.strip()
+            val = val.strip()
+            if key:
+                selectors.append(LabelSelector(key=key, value=val))
+        else:
+            selectors.append(LabelSelector(key=token, value=None))
+    return tuple(selectors)
 
 
 @dataclass(frozen=True)
 class Config:
+    """Runtime configuration loaded from environment variables."""
+
     apicurio_url: str
     public_url: str
     apicurio_api_key: str = ""
     apicurio_auth_header: str = "X-Api-Key"
     apicurio_auth_scheme: str = ""
-    public_groups: tuple[str, ...] = ("aios", "metis")
-    visibility_label_key: str = "visibility"
-    visibility_label_value: str = "public"
+    public_labels: tuple[LabelSelector, ...] = (
+        LabelSelector("visibility", "public"),
+        LabelSelector("public", "true"),
+        LabelSelector("public", ""),
+    )
+    public_groups: tuple[str, ...] = ()
     excluded_artifacts: tuple[str, ...] = ("index",)
     artifact_types: tuple[str, ...] = ("JSON", "OPENAPI")
     branch_pattern: str = r"^v[0-9]+$"
@@ -98,6 +221,14 @@ class Config:
 
     @classmethod
     def from_env(cls) -> Config:
+        """Builds a ``Config`` instance from process environment variables.
+
+        Returns:
+            Validated ``Config`` instance.
+
+        Raises:
+            ValueError: If ``APICURIO_URL`` or ``PUBLIC_URL`` is missing.
+        """
         api_key = os.environ.get("APICURIO_API_KEY", "").strip()
         api_key_file = os.environ.get("APICURIO_API_KEY_FILE", "").strip()
         if not api_key and api_key_file:
@@ -110,22 +241,51 @@ class Config:
         if not public_url:
             raise ValueError("PUBLIC_URL environment variable is required")
 
+        raw_labels = os.environ.get("PUBLIC_LABELS", "").strip()
+        if raw_labels:
+            public_labels = parse_label_selectors(raw_labels)
+        else:
+            legacy_key = os.environ.get("VISIBILITY_LABEL_KEY", "").strip()
+            legacy_val = os.environ.get("VISIBILITY_LABEL_VALUE", "").strip()
+            if legacy_key:
+                public_labels = (
+                    LabelSelector(
+                        key=legacy_key,
+                        value=legacy_val if legacy_val else None,
+                    ),
+                )
+            else:
+                public_labels = parse_label_selectors(
+                    "visibility=public,public=true,public"
+                )
+
         return cls(
             apicurio_url=apicurio_url,
             public_url=public_url,
             apicurio_api_key=api_key,
-            apicurio_auth_header=os.environ.get("APICURIO_AUTH_HEADER", "X-Api-Key").strip(),
-            apicurio_auth_scheme=os.environ.get("APICURIO_AUTH_SCHEME", "").strip(),
-            public_groups=_parse_csv(os.environ.get("PUBLIC_GROUPS", "aios,metis")),
-            visibility_label_key=os.environ.get("VISIBILITY_LABEL_KEY", "visibility").strip(),
-            visibility_label_value=os.environ.get("VISIBILITY_LABEL_VALUE", "public").strip(),
-            excluded_artifacts=_parse_csv(os.environ.get("EXCLUDED_ARTIFACTS", "index")),
-            artifact_types=tuple(
-                t.upper() for t in _parse_csv(os.environ.get("ARTIFACT_TYPES", "JSON,OPENAPI"))
+            apicurio_auth_header=os.environ.get(
+                "APICURIO_AUTH_HEADER", "X-Api-Key"
+            ).strip(),
+            apicurio_auth_scheme=os.environ.get(
+                "APICURIO_AUTH_SCHEME", ""
+            ).strip(),
+            public_labels=public_labels,
+            public_groups=_parse_csv(os.environ.get("PUBLIC_GROUPS", "")),
+            excluded_artifacts=_parse_csv(
+                os.environ.get("EXCLUDED_ARTIFACTS", "index")
             ),
-            branch_pattern=os.environ.get("BRANCH_PATTERN", r"^v[0-9]+$").strip(),
+            artifact_types=tuple(
+                t.upper()
+                for t in _parse_csv(
+                    os.environ.get("ARTIFACT_TYPES", "JSON,OPENAPI")
+                )
+            ),
+            branch_pattern=os.environ.get(
+                "BRANCH_PATTERN", r"^v[0-9]+$"
+            ).strip(),
             default_dialect=os.environ.get(
-                "DEFAULT_DIALECT", "https://json-schema.org/draft/2020-12/schema"
+                "DEFAULT_DIALECT",
+                "https://json-schema.org/draft/2020-12/schema",
             ).strip(),
             site_name=os.environ.get("SITE_NAME", "AstraTeam Public").strip(),
             site_description=os.environ.get(
@@ -134,30 +294,44 @@ class Config:
             action_title=os.environ.get("ACTION_TITLE", "").strip(),
             action_icon=os.environ.get("ACTION_ICON", "box-seam").strip(),
             action_url=os.environ.get("ACTION_URL", "").strip(),
-            hide_vendor_footer=os.environ.get("HIDE_VENDOR_FOOTER", "true").strip().lower()
-            in ("1", "true", "yes"),
-            hide_self_directory=os.environ.get("HIDE_SELF_DIRECTORY", "false").strip().lower()
-            in ("1", "true", "yes"),
+            hide_vendor_footer=_parse_bool(
+                os.environ.get("HIDE_VENDOR_FOOTER", "true")
+            ),
+            hide_self_directory=_parse_bool(
+                os.environ.get("HIDE_SELF_DIRECTORY", "false")
+            ),
             footer_text=os.environ.get("FOOTER_TEXT", "").strip(),
             footer_link_title=os.environ.get("FOOTER_LINK_TITLE", "").strip(),
             footer_link_url=os.environ.get("FOOTER_LINK_URL", "").strip(),
-            brand_logo_svg_data_uri=os.environ.get("BRAND_LOGO_DATA_URI", "").strip(),
+            brand_logo_svg_data_uri=os.environ.get(
+                "BRAND_LOGO_DATA_URI", ""
+            ).strip(),
             favicon_data_uri=os.environ.get("FAVICON_DATA_URI", "").strip(),
             html_head_extra=os.environ.get("HTML_HEAD", "").strip(),
-            sync_interval_seconds=float(os.environ.get("SYNC_INTERVAL_SECONDS", "15")),
-            http_timeout_seconds=float(os.environ.get("HTTP_TIMEOUT_SECONDS", "15")),
+            sync_interval_seconds=float(
+                os.environ.get("SYNC_INTERVAL_SECONDS", "15")
+            ),
+            http_timeout_seconds=float(
+                os.environ.get("HTTP_TIMEOUT_SECONDS", "15")
+            ),
             http_retries=int(os.environ.get("HTTP_RETRIES", "3")),
             server_port=int(os.environ.get("SOURCEMETA_ONE_PORT", "8000")),
             admin_port=int(os.environ.get("ADMIN_PORT", "8081")),
             work_dir=Path(os.environ.get("WORK_DIR", "/tmp/sourcemeta-sync")),
-            index_bin=os.environ.get("INDEX_BIN", "/usr/bin/sourcemeta-one-index"),
-            server_bin=os.environ.get("SERVER_BIN", "/usr/bin/sourcemeta-one-server"),
+            index_bin=os.environ.get(
+                "INDEX_BIN", "/usr/bin/sourcemeta-one-index"
+            ),
+            server_bin=os.environ.get(
+                "SERVER_BIN", "/usr/bin/sourcemeta-one-server"
+            ),
             log_level=os.environ.get("LOG_LEVEL", "INFO"),
         )
 
 
 @dataclass(frozen=True)
 class SchemaDocument:
+    """Represents a single schema file ready to be indexed by Sourcemeta One."""
+
     group_id: str
     artifact_id: str
     branch: str
@@ -168,6 +342,8 @@ class SchemaDocument:
 
 @dataclass(frozen=True)
 class GroupMetadata:
+    """Stores Apicurio group metadata used to populate Sourcemeta One."""
+
     group_id: str
     description: str = ""
     labels: dict[str, str] = field(default_factory=dict)
@@ -175,6 +351,8 @@ class GroupMetadata:
 
 @dataclass
 class SyncState:
+    """Thread-safe observability state exposed via ``/status`` and ``/metrics``."""
+
     started_at: float = field(default_factory=time.time)
     last_sync_at: float | None = None
     last_success_at: float | None = None
@@ -193,7 +371,15 @@ class SyncState:
 
 
 class ApicurioClient:
+    """Minimal read-only client for Apicurio Registry Core REST API v3."""
+
     def __init__(self, config: Config, logger: logging.Logger) -> None:
+        """Initializes the Apicurio API client.
+
+        Args:
+            config: Runtime configuration containing base URL and credentials.
+            logger: Structured logger instance.
+        """
         self.config = config
         self.logger = logger
         self.base = f"{config.apicurio_url}/apis/registry/v3"
@@ -215,24 +401,35 @@ class ApicurioClient:
         for attempt in range(1, self.config.http_retries + 1):
             req = urllib.request.Request(url, headers=headers, method="GET")
             try:
-                with urllib.request.urlopen(req, timeout=self.config.http_timeout_seconds) as resp:
+                with urllib.request.urlopen(
+                    req, timeout=self.config.http_timeout_seconds
+                ) as resp:
                     return resp.read()
             except urllib.error.HTTPError as exc:
                 body = exc.read().decode("utf-8", errors="replace")[:300]
                 if exc.code in (401, 403, 404):
-                    raise RuntimeError(f"GET {path} -> HTTP {exc.code}: {body}") from exc
-                last_err = RuntimeError(f"GET {path} -> HTTP {exc.code}: {body}")
+                    raise RuntimeError(
+                        f"GET {path} -> HTTP {exc.code}: {body}"
+                    ) from exc
+                last_err = RuntimeError(
+                    f"GET {path} -> HTTP {exc.code}: {body}"
+                )
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
             if attempt < self.config.http_retries:
                 time.sleep(min(2.0 ** (attempt - 1), 4.0))
-        raise RuntimeError(f"GET {path} failed after {self.config.http_retries} tries: {last_err}")
+        raise RuntimeError(
+            f"GET {path} failed after {self.config.http_retries} tries: "
+            f"{last_err}"
+        )
 
     def _get_json(self, path: str) -> dict[str, Any]:
         raw = self._get_bytes(path, accept="application/json")
         return json.loads(raw.decode("utf-8"))
 
-    def _paginate(self, path: str, items_key: str, extra_params: str = "") -> list[dict[str, Any]]:
+    def _paginate(
+        self, path: str, items_key: str, extra_params: str = ""
+    ) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         limit = 100
         offset = 0
@@ -253,6 +450,11 @@ class ApicurioClient:
         return results
 
     def list_groups(self) -> list[GroupMetadata]:
+        """Lists all non-default groups in Apicurio Registry.
+
+        Returns:
+            List of ``GroupMetadata`` entries.
+        """
         raw_groups = self._paginate("/groups", "groups")
         groups: list[GroupMetadata] = []
         for item in raw_groups:
@@ -269,6 +471,14 @@ class ApicurioClient:
         return groups
 
     def get_group(self, group_id: str) -> GroupMetadata | None:
+        """Fetches metadata for a single group.
+
+        Args:
+            group_id: Apicurio group identifier.
+
+        Returns:
+            ``GroupMetadata`` if accessible, otherwise ``None``.
+        """
         encoded = urllib.parse.quote(group_id, safe="")
         try:
             data = self._get_json(f"/groups/{encoded}")
@@ -281,20 +491,65 @@ class ApicurioClient:
         )
 
     def list_group_artifacts(self, group_id: str) -> list[dict[str, Any]]:
+        """Lists all artifacts within a group.
+
+        Args:
+            group_id: Apicurio group identifier.
+
+        Returns:
+            Raw artifact metadata dictionaries.
+        """
         encoded = urllib.parse.quote(group_id, safe="")
         return self._paginate(f"/groups/{encoded}/artifacts", "artifacts")
 
-    def search_artifacts_by_label(self, key: str, value: str) -> list[dict[str, Any]]:
-        label_param = urllib.parse.quote(f"{key}:{value}", safe=":")
-        return self._paginate("/search/artifacts", "artifacts", extra_params=f"labels={label_param}")
+    def search_artifacts_by_selector(
+        self, selector: LabelSelector
+    ) -> list[dict[str, Any]]:
+        """Searches artifacts matching a label selector.
+
+        Args:
+            selector: Label selector (``key=value`` or bare ``key``).
+
+        Returns:
+            Raw matching artifact metadata dictionaries.
+        """
+        label_param = urllib.parse.quote(selector.to_query_param(), safe=":")
+        return self._paginate(
+            "/search/artifacts",
+            "artifacts",
+            extra_params=f"labels={label_param}",
+        )
 
     def list_branches(self, group_id: str, artifact_id: str) -> list[str]:
+        """Lists branch identifiers for an artifact.
+
+        Args:
+            group_id: Apicurio group identifier.
+            artifact_id: Apicurio artifact identifier.
+
+        Returns:
+            List of branch IDs.
+        """
         g_enc = urllib.parse.quote(group_id, safe="")
         a_enc = urllib.parse.quote(artifact_id, safe="")
-        items = self._paginate(f"/groups/{g_enc}/artifacts/{a_enc}/branches", "branches")
+        items = self._paginate(
+            f"/groups/{g_enc}/artifacts/{a_enc}/branches", "branches"
+        )
         return [str(b["branchId"]) for b in items if b.get("branchId")]
 
-    def fetch_branch_content(self, group_id: str, artifact_id: str, branch: str) -> bytes:
+    def fetch_branch_content(
+        self, group_id: str, artifact_id: str, branch: str
+    ) -> bytes:
+        """Downloads the raw content at the tip of an artifact branch.
+
+        Args:
+            group_id: Apicurio group identifier.
+            artifact_id: Apicurio artifact identifier.
+            branch: Branch identifier (for example, ``"v1"`` or ``"latest"``).
+
+        Returns:
+            Raw schema content bytes.
+        """
         g_enc = urllib.parse.quote(group_id, safe="")
         a_enc = urllib.parse.quote(artifact_id, safe="")
         b_enc = urllib.parse.quote(f"branch={branch}", safe="=")
@@ -302,6 +557,13 @@ class ApicurioClient:
             f"/groups/{g_enc}/artifacts/{a_enc}/versions/{b_enc}/content",
             accept="application/json, */*",
         )
+
+
+def matches_any_selector(
+    labels: dict[str, str], selectors: tuple[LabelSelector, ...]
+) -> bool:
+    """Returns True if ``labels`` satisfies at least one selector."""
+    return any(sel.matches(labels) for sel in selectors)
 
 
 def normalize_schema_content(
@@ -312,6 +574,23 @@ def normalize_schema_content(
     artifact_type: str,
     logger: logging.Logger,
 ) -> bytes | None:
+    """Validates JSON syntax and rebases foreign ``$id`` URIs if required.
+
+    Sourcemeta One rejects schemas declaring a ``$id`` outside their collection
+    ``baseUri``. Matching ``$id`` values are preserved byte-for-byte.
+
+    Args:
+        raw: Raw content bytes fetched from Apicurio.
+        public_url: Public origin URL configured for Sourcemeta One.
+        group_id: Collection / Apicurio group name.
+        relative_path: Path of the file within the collection directory.
+        artifact_type: Apicurio artifact type (for example, ``"JSON"``).
+        logger: Structured logger instance.
+
+    Returns:
+        Normalized UTF-8 JSON bytes, or ``None`` if the payload is not a JSON
+        object.
+    """
     try:
         doc = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -338,7 +617,9 @@ def normalize_schema_content(
     if artifact_type == "JSON":
         expected_prefix = f"{public_url}/{group_id}/"
         current_id = doc.get("$id")
-        if isinstance(current_id, str) and not current_id.startswith(expected_prefix):
+        if isinstance(current_id, str) and not current_id.startswith(
+            expected_prefix
+        ):
             rebased_id = f"{public_url}/{group_id}/{relative_path}"
             log_event(
                 logger,
@@ -350,7 +631,9 @@ def normalize_schema_content(
                 rebased_id=rebased_id,
             )
             doc["$id"] = rebased_id
-            return (json.dumps(doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+            return (
+                json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
+            ).encode("utf-8")
 
     return raw
 
@@ -360,6 +643,21 @@ def discover_public_schemas(
     config: Config,
     logger: logging.Logger,
 ) -> tuple[dict[str, GroupMetadata], list[SchemaDocument]]:
+    """Discovers all schemas eligible for publication from Apicurio Registry.
+
+    A schema is eligible if its group is listed in ``config.public_groups``,
+    its group carries a label matching ``config.public_labels``, or the
+    artifact itself carries a label matching ``config.public_labels``.
+
+    Args:
+        client: Apicurio REST client.
+        config: Runtime configuration.
+        logger: Structured logger instance.
+
+    Returns:
+        A tuple ``(used_groups, documents)`` containing metadata for non-empty
+        collections and the list of normalized schema documents.
+    """
     branch_re = re.compile(config.branch_pattern)
     excluded = set(config.excluded_artifacts)
     allowed_types = set(config.artifact_types)
@@ -370,10 +668,7 @@ def discover_public_schemas(
     try:
         for grp in client.list_groups():
             groups_meta[grp.group_id] = grp
-            if (
-                config.visibility_label_key
-                and grp.labels.get(config.visibility_label_key) == config.visibility_label_value
-            ):
+            if matches_any_selector(grp.labels, config.public_labels):
                 public_group_ids.add(grp.group_id)
     except RuntimeError as exc:
         log_event(
@@ -387,12 +682,13 @@ def discover_public_schemas(
             meta = client.get_group(gid)
             groups_meta[gid] = meta or GroupMetadata(group_id=gid)
 
-    # Key: (group_id, artifact_id) -> artifact_type
     targets: dict[tuple[str, str], str] = {}
 
     for gid in sorted(public_group_ids):
         if gid not in groups_meta:
-            groups_meta[gid] = client.get_group(gid) or GroupMetadata(group_id=gid)
+            groups_meta[gid] = client.get_group(gid) or GroupMetadata(
+                group_id=gid
+            )
         try:
             artifacts = client.list_group_artifacts(gid)
         except RuntimeError as exc:
@@ -411,30 +707,31 @@ def discover_public_schemas(
                 continue
             targets[(gid, aid)] = atype
 
-    if config.visibility_label_key and config.visibility_label_value:
+    for selector in config.public_labels:
         try:
-            labeled = client.search_artifacts_by_label(
-                config.visibility_label_key, config.visibility_label_value
-            )
-            for art in labeled:
-                gid = str(art.get("groupId") or "")
-                aid = str(art.get("artifactId") or "")
-                atype = str(art.get("artifactType") or "").upper()
-                if not gid or gid == "default" or not aid or aid in excluded:
-                    continue
-                if atype not in allowed_types:
-                    continue
-                if gid not in groups_meta:
-                    groups_meta[gid] = client.get_group(gid) or GroupMetadata(group_id=gid)
-                targets[(gid, aid)] = atype
+            labeled = client.search_artifacts_by_selector(selector)
         except RuntimeError as exc:
             log_event(
                 logger,
                 logging.WARNING,
                 "search_labeled_artifacts_failed",
-                label=f"{config.visibility_label_key}:{config.visibility_label_value}",
+                selector=str(selector),
                 error=str(exc),
             )
+            continue
+        for art in labeled:
+            gid = str(art.get("groupId") or "")
+            aid = str(art.get("artifactId") or "")
+            atype = str(art.get("artifactType") or "").upper()
+            if not gid or gid == "default" or not aid or aid in excluded:
+                continue
+            if atype not in allowed_types:
+                continue
+            if gid not in groups_meta:
+                groups_meta[gid] = client.get_group(gid) or GroupMetadata(
+                    group_id=gid
+                )
+            targets[(gid, aid)] = atype
 
     docs: list[SchemaDocument] = []
     for (gid, aid), atype in sorted(targets.items()):
@@ -459,7 +756,9 @@ def discover_public_schemas(
 
         ext = ".schema.json" if atype == "JSON" else ".json"
         for branch in matched:
-            rel_path = f"{aid}{ext}" if branch == "latest" else f"{branch}/{aid}{ext}"
+            rel_path = (
+                f"{aid}{ext}" if branch == "latest" else f"{branch}/{aid}{ext}"
+            )
             try:
                 raw = client.fetch_branch_content(gid, aid, branch)
             except RuntimeError as exc:
@@ -489,61 +788,86 @@ def discover_public_schemas(
                 )
             )
 
-    used_groups = {d.group_id: groups_meta.get(d.group_id, GroupMetadata(d.group_id)) for d in docs}
+    used_groups = {
+        d.group_id: groups_meta.get(d.group_id, GroupMetadata(d.group_id))
+        for d in docs
+    }
     return used_groups, docs
 
 
 def build_html_head(config: Config) -> str:
+    """Generates custom ``<head>`` HTML for branding and footer replacement.
+
+    Args:
+        config: Runtime configuration with branding flags and URIs.
+
+    Returns:
+        Concatenated ``<style>``, ``<script>``, and extra HTML snippets.
+    """
     css_rules: list[str] = []
     js_lines: list[str] = []
 
     if config.hide_vendor_footer:
         css_rules.append("footer > * { display: none !important; }")
-        css_rules.append("footer .custom-brand-footer { display: flex !important; width: 100%; justify-content: space-between; align-items: center; gap: 1rem; flex-wrap: wrap; }")
+        css_rules.append(
+            "footer .custom-brand-footer { display: flex !important; "
+            "width: 100%; justify-content: space-between; "
+            "align-items: center; gap: 1rem; flex-wrap: wrap; }"
+        )
         footer_left = config.footer_text or f"{config.site_name} Schemas"
-        footer_link_title = config.footer_link_title
-        footer_link_url = config.footer_link_url
+        link_snippet = ""
+        if config.footer_link_title and config.footer_link_url:
+            link_snippet = (
+                "var r=document.createElement('small');"
+                "var a=document.createElement('a');"
+                "a.className='text-secondary text-decoration-none';"
+                f"a.href={json.dumps(config.footer_link_url)};"
+                f"a.textContent={json.dumps(config.footer_link_title)};"
+                "r.appendChild(a);wrap.appendChild(r);"
+            )
         js_lines.append(
             "document.addEventListener('DOMContentLoaded',function(){"
             "var f=document.querySelector('footer');if(!f)return;"
             "f.innerHTML='';"
-            "var wrap=document.createElement('div');wrap.className='custom-brand-footer';"
-            "var l=document.createElement('small');l.className='text-secondary';"
+            "var wrap=document.createElement('div');"
+            "wrap.className='custom-brand-footer';"
+            "var l=document.createElement('small');"
+            "l.className='text-secondary';"
             f"l.textContent={json.dumps(footer_left)};wrap.appendChild(l);"
-            + (
-                "var r=document.createElement('small');"
-                "var a=document.createElement('a');a.className='text-secondary text-decoration-none';"
-                f"a.href={json.dumps(footer_link_url)};a.textContent={json.dumps(footer_link_title)};"
-                "r.appendChild(a);wrap.appendChild(r);"
-                if footer_link_title and footer_link_url
-                else ""
-            )
-            + "f.appendChild(wrap);});"
+            f"{link_snippet}"
+            "f.appendChild(wrap);});"
         )
 
     if config.brand_logo_svg_data_uri:
         safe_uri = config.brand_logo_svg_data_uri.replace("'", "%27")
         css_rules.append(
             "a.navbar-brand::before {"
-            "content: ''; display: inline-block; width: 22px; height: 22px; margin-right: 10px;"
-            f"background: url('{safe_uri}') center/contain no-repeat; flex-shrink: 0; }}"
+            "content: ''; display: inline-block; width: 22px; height: 22px; "
+            "margin-right: 10px; "
+            f"background: url('{safe_uri}') center/contain no-repeat; "
+            "flex-shrink: 0; }"
         )
 
     if config.favicon_data_uri:
         js_lines.append(
             "(function(){"
-            "document.querySelectorAll(\"link[rel*='icon']\").forEach(function(el){el.remove();});"
-            "var l=document.createElement('link');l.rel='icon';l.type='image/svg+xml';"
-            f"l.href={json.dumps(config.favicon_data_uri)};document.head.appendChild(l);"
-            "})();"
+            "document.querySelectorAll(\"link[rel*='icon']\").forEach("
+            "function(el){el.remove();});"
+            "var l=document.createElement('link');l.rel='icon';"
+            "l.type='image/svg+xml';"
+            f"l.href={json.dumps(config.favicon_data_uri)};"
+            "document.head.appendChild(l);})();"
         )
 
     if config.hide_self_directory:
         js_lines.append(
             "document.addEventListener('DOMContentLoaded',function(){"
-            "document.querySelectorAll('h2,h3,h4,h5,h6,p,div').forEach(function(el){"
-            "if(el.children.length===0 && el.textContent && el.textContent.trim()==='Special directories'){"
-            "var tbl=el.nextElementSibling;if(tbl)tbl.style.display='none';el.style.display='none';"
+            "document.querySelectorAll('h2,h3,h4,h5,h6,p,div').forEach("
+            "function(el){"
+            "if(el.children.length===0 && el.textContent && "
+            "el.textContent.trim()==='Special directories'){"
+            "var tbl=el.nextElementSibling;"
+            "if(tbl)tbl.style.display='none';el.style.display='none';"
             "}});});"
         )
 
@@ -561,6 +885,15 @@ def build_one_config(
     config: Config,
     groups: dict[str, GroupMetadata],
 ) -> dict[str, Any]:
+    """Builds the ``one.json`` configuration document for Sourcemeta One.
+
+    Args:
+        config: Runtime configuration.
+        groups: Non-empty collections discovered from Apicurio Registry.
+
+    Returns:
+        Dictionary serializable as ``one.json``.
+    """
     html_cfg: dict[str, Any] = {
         "name": config.site_name,
         "description": config.site_description,
@@ -578,8 +911,13 @@ def build_one_config(
     contents: dict[str, Any] = {}
     for gid in sorted(groups):
         meta = groups[gid]
+        title = (
+            gid.upper()
+            if len(gid) <= 4
+            else gid.replace("-", " ").title()
+        )
         entry: dict[str, Any] = {
-            "title": gid.upper() if len(gid) <= 4 else gid.replace("-", " ").title(),
+            "title": title,
             "path": f"./schemas/{gid}",
             "baseUri": f"{config.public_url}/{gid}",
             "defaultDialect": config.default_dialect,
@@ -595,9 +933,24 @@ def build_one_config(
     }
 
 
-def compute_snapshot_hash(one_cfg: dict[str, Any], docs: list[SchemaDocument]) -> str:
+def compute_snapshot_hash(
+    one_cfg: dict[str, Any], docs: list[SchemaDocument]
+) -> str:
+    """Computes a deterministic SHA-256 digest of configuration and schemas.
+
+    Args:
+        one_cfg: Generated ``one.json`` dictionary.
+        docs: Discovered schema documents.
+
+    Returns:
+        Hex-encoded SHA-256 digest.
+    """
     hasher = hashlib.sha256()
-    hasher.update(json.dumps(one_cfg, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    hasher.update(
+        json.dumps(one_cfg, sort_keys=True, separators=(",", ":")).encode(
+            "utf-8"
+        )
+    )
     for doc in sorted(docs, key=lambda d: (d.group_id, d.relative_path)):
         hasher.update(b"\0")
         hasher.update(f"{doc.group_id}/{doc.relative_path}".encode("utf-8"))
@@ -611,6 +964,16 @@ def materialize_workspace(
     one_cfg: dict[str, Any],
     docs: list[SchemaDocument],
 ) -> Path:
+    """Writes ``one.json`` and schema files into a clean staging directory.
+
+    Args:
+        stage_dir: Directory recreated on each build.
+        one_cfg: Generated ``one.json`` dictionary.
+        docs: Schema documents to write under ``schemas/<group>/``.
+
+    Returns:
+        Path to the written ``one.json`` file.
+    """
     if stage_dir.exists():
         shutil.rmtree(stage_dir)
     stage_dir.mkdir(parents=True, exist_ok=True)
@@ -620,13 +983,25 @@ def materialize_workspace(
         target.write_bytes(doc.content)
     one_json_path = stage_dir / "one.json"
     one_json_path.write_text(
-        json.dumps(one_cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        json.dumps(one_cfg, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
     )
     return one_json_path
 
 
 class ServerSupervisor:
-    def __init__(self, config: Config, state: SyncState, logger: logging.Logger) -> None:
+    """Manages double-buffered index slots and ``sourcemeta-one-server``."""
+
+    def __init__(
+        self, config: Config, state: SyncState, logger: logging.Logger
+    ) -> None:
+        """Initializes the supervisor.
+
+        Args:
+            config: Runtime configuration.
+            state: Shared observability state.
+            logger: Structured logger instance.
+        """
         self.config = config
         self.state = state
         self.logger = logger
@@ -636,11 +1011,24 @@ class ServerSupervisor:
         self._slot_index = 0
 
     def next_slot_dir(self) -> tuple[str, Path]:
+        """Allocates the inactive output slot directory for the next build."""
         name = self._slots[self._slot_index % len(self._slots)]
         self._slot_index += 1
         return name, self.config.work_dir / "output" / name
 
     def run_index(self, one_json_path: Path, out_dir: Path) -> float:
+        """Runs ``sourcemeta-one-index`` into ``out_dir``.
+
+        Args:
+            one_json_path: Path to staged ``one.json``.
+            out_dir: Empty output directory for the compiled index.
+
+        Returns:
+            Indexing duration in seconds.
+
+        Raises:
+            RuntimeError: If the indexer exits with a non-zero status code.
+        """
         if out_dir.exists():
             shutil.rmtree(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -654,9 +1042,9 @@ class ServerSupervisor:
         duration = time.monotonic() - started
         if proc.returncode != 0:
             shutil.rmtree(out_dir, ignore_errors=True)
+            output = (proc.stderr or proc.stdout).strip()[:1000]
             raise RuntimeError(
-                f"sourcemeta-one-index failed (rc={proc.returncode}): "
-                f"{(proc.stderr or proc.stdout).strip()[:1000]}"
+                f"sourcemeta-one-index failed (rc={proc.returncode}): {output}"
             )
         return duration
 
@@ -673,7 +1061,11 @@ class ServerSupervisor:
         self._proc = None
 
     def _start_locked(self, slot_name: str, out_dir: Path) -> None:
-        cmd = [self.config.server_bin, str(out_dir), str(self.config.server_port)]
+        cmd = [
+            self.config.server_bin,
+            str(out_dir),
+            str(self.config.server_port),
+        ]
         self._proc = subprocess.Popen(cmd)
         with self.state.lock:
             self.state.server_pid = self._proc.pid
@@ -688,6 +1080,7 @@ class ServerSupervisor:
         )
 
     def switch_to(self, slot_name: str, out_dir: Path) -> None:
+        """Stops the previous server, starts the new slot, and cleans the old."""
         with self._proc_lock:
             old_slot = self.state.active_slot
             self._stop_locked()
@@ -698,6 +1091,7 @@ class ServerSupervisor:
                     shutil.rmtree(old_dir, ignore_errors=True)
 
     def ensure_running(self) -> None:
+        """Restarts ``sourcemeta-one-server`` if it exited unexpectedly."""
         with self._proc_lock:
             if self._proc is None:
                 return
@@ -719,6 +1113,7 @@ class ServerSupervisor:
                 self._start_locked(slot_name, out_dir)
 
     def is_healthy(self) -> bool:
+        """Checks whether the child server process responds 200 on healthz."""
         with self._proc_lock:
             if self._proc is None or self._proc.poll() is not None:
                 return False
@@ -730,6 +1125,7 @@ class ServerSupervisor:
             return False
 
     def stop(self) -> None:
+        """Stops the supervised server process cleanly."""
         with self._proc_lock:
             self._stop_locked()
             with self.state.lock:
@@ -737,6 +1133,8 @@ class ServerSupervisor:
 
 
 class SyncController:
+    """Coordinates periodic and on-demand Apicurio-to-Sourcemeta-One syncs."""
+
     def __init__(
         self,
         config: Config,
@@ -745,6 +1143,7 @@ class SyncController:
         state: SyncState,
         logger: logging.Logger,
     ) -> None:
+        """Initializes the sync controller."""
         self.config = config
         self.client = client
         self.supervisor = supervisor
@@ -755,6 +1154,15 @@ class SyncController:
         self.shutdown_event = threading.Event()
 
     def sync_once(self, force: bool = False) -> bool:
+        """Runs a single discovery, diff, index, and reload cycle.
+
+        Args:
+            force: If True, rebuilds and reloads even when the snapshot hash
+                is unchanged.
+
+        Returns:
+            True if a new index was built and activated, False otherwise.
+        """
         with self._sync_lock:
             now = time.time()
             with self.state.lock:
@@ -763,11 +1171,17 @@ class SyncController:
                 previous_hash = self.state.snapshot_sha256
 
             try:
-                groups, docs = discover_public_schemas(self.client, self.config, self.logger)
+                groups, docs = discover_public_schemas(
+                    self.client, self.config, self.logger
+                )
                 one_cfg = build_one_config(self.config, groups)
                 new_hash = compute_snapshot_hash(one_cfg, docs)
 
-                if not force and new_hash == previous_hash and self.supervisor.is_healthy():
+                if (
+                    not force
+                    and new_hash == previous_hash
+                    and self.supervisor.is_healthy()
+                ):
                     with self.state.lock:
                         self.state.last_success_at = time.time()
                         self.state.last_error = None
@@ -822,12 +1236,21 @@ class SyncController:
 
 
 def format_metrics(state: SyncState, server_up: bool) -> str:
+    """Renders Prometheus exposition metrics from ``SyncState``.
+
+    Args:
+        state: Shared sync state.
+        server_up: Current health status of ``sourcemeta-one-server``.
+
+    Returns:
+        Prometheus text format 0.0.4 payload.
+    """
     with state.lock:
         lines = [
-            "# HELP apicurio_one_sync_schemas Number of schemas indexed in Sourcemeta One.",
+            "# HELP apicurio_one_sync_schemas Schemas indexed in Sourcemeta One.",
             "# TYPE apicurio_one_sync_schemas gauge",
             f"apicurio_one_sync_schemas {len(state.schemas)}",
-            "# HELP apicurio_one_sync_collections Number of collections indexed in Sourcemeta One.",
+            "# HELP apicurio_one_sync_collections Collections indexed in Sourcemeta One.",
             "# TYPE apicurio_one_sync_collections gauge",
             f"apicurio_one_sync_collections {len(state.collections)}",
             "# HELP apicurio_one_sync_runs_total Total sync loop executions.",
@@ -836,19 +1259,21 @@ def format_metrics(state: SyncState, server_up: bool) -> str:
             "# HELP apicurio_one_sync_errors_total Total failed sync attempts.",
             "# TYPE apicurio_one_sync_errors_total counter",
             f"apicurio_one_sync_errors_total {state.sync_errors_total}",
-            "# HELP apicurio_one_sync_reloads_total Total index rebuilds and server reloads.",
+            "# HELP apicurio_one_sync_reloads_total Total index rebuilds and reloads.",
             "# TYPE apicurio_one_sync_reloads_total counter",
             f"apicurio_one_sync_reloads_total {state.reloads_total}",
-            "# HELP apicurio_one_sync_server_restarts_total Unexpected server restarts.",
+            "# HELP apicurio_one_sync_server_restarts_total Unexpected restarts.",
             "# TYPE apicurio_one_sync_server_restarts_total counter",
             f"apicurio_one_sync_server_restarts_total {state.server_restarts_total}",
-            "# HELP apicurio_one_sync_last_index_duration_seconds Last index build duration.",
+            "# HELP apicurio_one_sync_last_index_duration_seconds Last index duration.",
             "# TYPE apicurio_one_sync_last_index_duration_seconds gauge",
-            f"apicurio_one_sync_last_index_duration_seconds {state.last_index_duration_seconds:.6f}",
-            "# HELP apicurio_one_sync_last_success_timestamp_seconds Unix timestamp of last success.",
+            "apicurio_one_sync_last_index_duration_seconds "
+            f"{state.last_index_duration_seconds:.6f}",
+            "# HELP apicurio_one_sync_last_success_timestamp_seconds Last success unix time.",
             "# TYPE apicurio_one_sync_last_success_timestamp_seconds gauge",
-            f"apicurio_one_sync_last_success_timestamp_seconds {state.last_success_at or 0:.3f}",
-            "# HELP apicurio_one_sync_server_up Whether sourcemeta-one-server health check passes.",
+            "apicurio_one_sync_last_success_timestamp_seconds "
+            f"{state.last_success_at or 0:.3f}",
+            "# HELP apicurio_one_sync_server_up Whether server health check passes.",
             "# TYPE apicurio_one_sync_server_up gauge",
             f"apicurio_one_sync_server_up {1 if server_up else 0}",
         ]
@@ -856,7 +1281,18 @@ def format_metrics(state: SyncState, server_up: bool) -> str:
 
 
 def make_admin_server(controller: SyncController) -> ThreadingHTTPServer:
+    """Creates the threaded admin HTTP server for health, status, and metrics.
+
+    Args:
+        controller: Active ``SyncController`` instance.
+
+    Returns:
+        Bound ``ThreadingHTTPServer`` ready for ``serve_forever()``.
+    """
+
     class AdminHandler(BaseHTTPRequestHandler):
+        """HTTP handler for ``/healthz``, ``/readyz``, ``/status``, ``/metrics``."""
+
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
@@ -875,7 +1311,12 @@ def make_admin_server(controller: SyncController) -> ThreadingHTTPServer:
             if path == "/readyz":
                 ready = controller.supervisor.is_healthy()
                 code = 200 if ready else 503
-                body = json.dumps({"status": "ready" if ready else "not_ready"}).encode("utf-8") + b"\n"
+                body = (
+                    json.dumps(
+                        {"status": "ready" if ready else "not_ready"}
+                    ).encode("utf-8")
+                    + b"\n"
+                )
                 self._send(code, "application/json", body)
                 return
             if path == "/status":
@@ -886,25 +1327,41 @@ def make_admin_server(controller: SyncController) -> ThreadingHTTPServer:
                         "serverPid": controller.state.server_pid,
                         "activeSlot": controller.state.active_slot,
                         "snapshotSha256": controller.state.snapshot_sha256,
+                        "publicLabels": [
+                            str(s) for s in controller.config.public_labels
+                        ],
                         "collections": controller.state.collections,
                         "schemas": controller.state.schemas,
                         "syncRunsTotal": controller.state.sync_runs_total,
                         "syncErrorsTotal": controller.state.sync_errors_total,
                         "reloadsTotal": controller.state.reloads_total,
-                        "serverRestartsTotal": controller.state.server_restarts_total,
+                        "serverRestartsTotal": (
+                            controller.state.server_restarts_total
+                        ),
                         "lastIndexDurationMs": round(
-                            controller.state.last_index_duration_seconds * 1000, 1
+                            controller.state.last_index_duration_seconds * 1000,
+                            1,
                         ),
                         "lastSyncAt": controller.state.last_sync_at,
                         "lastSuccessAt": controller.state.last_success_at,
                         "lastError": controller.state.last_error,
-                        "uptimeSeconds": round(time.time() - controller.state.started_at, 1),
+                        "uptimeSeconds": round(
+                            time.time() - controller.state.started_at, 1
+                        ),
                     }
-                self._send(200, "application/json", (json.dumps(payload, indent=2) + "\n").encode("utf-8"))
+                self._send(
+                    200,
+                    "application/json",
+                    (json.dumps(payload, indent=2) + "\n").encode("utf-8"),
+                )
                 return
             if path == "/metrics":
-                body = format_metrics(controller.state, controller.supervisor.is_healthy()).encode("utf-8")
-                self._send(200, "text/plain; version=0.0.4; charset=utf-8", body)
+                body = format_metrics(
+                    controller.state, controller.supervisor.is_healthy()
+                ).encode("utf-8")
+                self._send(
+                    200, "text/plain; version=0.0.4; charset=utf-8", body
+                )
                 return
             self._send(404, "application/json", b'{"error":"not_found"}\n')
 
@@ -912,15 +1369,22 @@ def make_admin_server(controller: SyncController) -> ThreadingHTTPServer:
             path = urllib.parse.urlsplit(self.path).path
             if path == "/reload":
                 controller.wakeup.set()
-                log_event(controller.logger, logging.INFO, "manual_reload_requested")
-                self._send(202, "application/json", b'{"status":"sync_triggered"}\n')
+                log_event(
+                    controller.logger, logging.INFO, "manual_reload_requested"
+                )
+                self._send(
+                    202, "application/json", b'{"status":"sync_triggered"}\n'
+                )
                 return
             self._send(404, "application/json", b'{"error":"not_found"}\n')
 
-    return ThreadingHTTPServer(("0.0.0.0", controller.config.admin_port), AdminHandler)
+    return ThreadingHTTPServer(
+        ("0.0.0.0", controller.config.admin_port), AdminHandler
+    )
 
 
 def main() -> int:
+    """Process entrypoint for ``apicurio-one-sync``."""
     config = Config.from_env()
     logger = setup_logging(config.log_level)
     state = SyncState()
@@ -929,7 +1393,12 @@ def main() -> int:
     controller = SyncController(config, client, supervisor, state, logger)
 
     def _handle_signal(signum: int, _frame: Any) -> None:
-        log_event(logger, logging.INFO, "signal_received_shutting_down", signal=signum)
+        log_event(
+            logger,
+            logging.INFO,
+            "signal_received_shutting_down",
+            signal=signum,
+        )
         controller.shutdown_event.set()
         controller.wakeup.set()
 
@@ -937,7 +1406,9 @@ def main() -> int:
     signal.signal(signal.SIGINT, _handle_signal)
 
     admin_server = make_admin_server(controller)
-    admin_thread = threading.Thread(target=admin_server.serve_forever, daemon=True)
+    admin_thread = threading.Thread(
+        target=admin_server.serve_forever, daemon=True
+    )
     admin_thread.start()
 
     log_event(
@@ -946,8 +1417,8 @@ def main() -> int:
         "starting_apicurio_one_sync",
         apicurio_url=config.apicurio_url,
         public_url=config.public_url,
+        public_labels=[str(s) for s in config.public_labels],
         public_groups=list(config.public_groups),
-        visibility_label=f"{config.visibility_label_key}={config.visibility_label_value}",
         sync_interval_seconds=config.sync_interval_seconds,
         server_port=config.server_port,
         admin_port=config.admin_port,
