@@ -1,0 +1,32 @@
+---
+schemaVersion: "2.0.0"
+
+commandTests:
+  - name: "python3 is installed"
+    command: "python3"
+    args: ["--version"]
+    exitCode: 0
+
+  - name: "apicurio-one-sync parses cleanly"
+    command: "python3"
+    args: ["-B", "-c", "import ast; ast.parse(open('/usr/local/bin/apicurio-one-sync').read())"]
+    exitCode: 0
+
+  - name: "sourcemeta-one-index is present and runnable"
+    command: "/usr/bin/sourcemeta-one-index"
+    args: ["--help"]
+    exitCode: 0
+
+fileExistenceTests:
+  - name: "sourcemeta-one-index exists"
+    path: /usr/bin/sourcemeta-one-index
+    shouldExist: true
+
+  - name: "sourcemeta-one-server exists"
+    path: /usr/bin/sourcemeta-one-server
+    shouldExist: true
+
+  - name: "apicurio-one-sync entrypoint exists"
+    path: /usr/local/bin/apicurio-one-sync
+    shouldExist: true
+    permissions: "-rwxr-xr-x"
