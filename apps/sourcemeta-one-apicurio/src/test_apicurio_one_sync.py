@@ -236,6 +236,51 @@ class TestApicurioOneSync(unittest.TestCase):
         self.assertIn("bad schema", state.last_error or "")
         supervisor.switch_to.assert_not_called()
 
+    def test_filter_search_results_and_catalog_entries(self) -> None:
+        raw = [
+            {"path": "/self/v1/schemas/api/search/response", "title": "Self"},
+            {"path": "/aios/v1/aios-flow", "title": "AIOS Flow"},
+            {"path": "/self/v1/schemas/mcp/call", "title": "MCP"},
+            {"path": "/metis/v1/bank-template", "title": "Bank Template"},
+        ]
+        cleaned = mod.filter_search_results(raw, limit=1)
+        self.assertEqual(cleaned, [{"path": "/aios/v1/aios-flow", "title": "AIOS Flow"}])
+        cleaned_all = mod.filter_search_results(raw, limit=10)
+        self.assertEqual([e["path"] for e in cleaned_all], [
+            "/aios/v1/aios-flow",
+            "/metis/v1/bank-template",
+        ])
+
+        docs = [
+            mod.SchemaDocument(
+                group_id="aios",
+                artifact_id="aios-flow",
+                branch="v1",
+                artifact_type="JSON",
+                relative_path="v1/aios-flow.schema.json",
+                content=b"{}",
+            ),
+            mod.SchemaDocument(
+                group_id="misc",
+                artifact_id="simple",
+                branch="latest",
+                artifact_type="JSON",
+                relative_path="simple.schema.json",
+                content=b"{}",
+            ),
+        ]
+        entries = mod.build_catalog_entries("https://schemas.astrateam.net", docs)
+        self.assertEqual(entries[0]["portalUrl"], "https://schemas.astrateam.net/aios/v1/aios-flow")
+        self.assertEqual(
+            entries[0]["schemaUrl"],
+            "https://schemas.astrateam.net/aios/v1/aios-flow.schema.json",
+        )
+        self.assertEqual(
+            entries[0]["bundleUrl"],
+            "https://schemas.astrateam.net/aios/v1/aios-flow.json?bundle=1",
+        )
+        self.assertEqual(entries[1]["portalUrl"], "https://schemas.astrateam.net/misc/simple")
+
     def test_prometheus_metrics_output(self) -> None:
         state = mod.SyncState(
             collections=["aios", "metis"],

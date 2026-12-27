@@ -13,6 +13,8 @@ An embedded Python 3 supervisor (`apicurio-one-sync`, stdlib only) polls Apicuri
   - `GET /healthz` — liveness check
   - `GET /readyz` — readiness check (verifies live `sourcemeta-one-server` `/self/v1/health`)
   - `GET /status` — JSON sync snapshot (collections, schemas, SHA-256, index latency, last error)
+  - `GET /catalog` — clean JSON listing of all published public schemas (with portal, schema, and bundle URLs)
+  - `GET /search-proxy` — filtered proxy over `/self/v1/api/search` that excludes internal `/self/*` meta-schemas
   - `GET /metrics` — Prometheus exposition metrics
   - `POST /reload` — trigger an immediate re-sync
 

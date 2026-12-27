@@ -361,6 +361,7 @@ class SyncState:
     snapshot_sha256: str = ""
     collections: list[str] = field(default_factory=list)
     schemas: list[str] = field(default_factory=list)
+    catalog_entries: list[dict[str, str]] = field(default_factory=list)
     sync_runs_total: int = 0
     sync_errors_total: int = 0
     reloads_total: int = 0
@@ -1201,10 +1202,14 @@ class SyncController:
                 self.supervisor.switch_to(slot_name, out_dir)
 
                 schema_paths = [f"{d.group_id}/{d.relative_path}" for d in docs]
+                catalog_entries = build_catalog_entries(
+                    self.config.public_url, docs
+                )
                 with self.state.lock:
                     self.state.snapshot_sha256 = new_hash
                     self.state.collections = sorted(groups)
                     self.state.schemas = schema_paths
+                    self.state.catalog_entries = catalog_entries
                     self.state.last_index_duration_seconds = duration
                     self.state.last_success_at = time.time()
                     self.state.last_error = None
@@ -1233,6 +1238,144 @@ class SyncController:
                     error=str(exc),
                 )
                 return False
+
+
+def build_catalog_entries(
+    public_url: str, docs: list[SchemaDocument]
+) -> list[dict[str, str]]:
+    """Builds clean public catalog descriptors for ``GET /catalog``.
+
+    Args:
+        public_url: Public origin URL (without trailing slash).
+        docs: Normalized schema documents currently indexed.
+
+    Returns:
+        Sorted list of JSON-serializable catalog entries.
+    """
+    entries: list[dict[str, str]] = []
+    for doc in sorted(docs, key=lambda d: (d.group_id, d.relative_path)):
+        if doc.branch == "latest":
+            portal_path = f"/{doc.group_id}/{doc.artifact_id}"
+        else:
+            portal_path = f"/{doc.group_id}/{doc.branch}/{doc.artifact_id}"
+        entries.append(
+            {
+                "collection": doc.group_id,
+                "artifact": doc.artifact_id,
+                "branch": doc.branch,
+                "artifactType": doc.artifact_type,
+                "path": portal_path,
+                "portalUrl": f"{public_url}{portal_path}",
+                "schemaUrl": f"{public_url}/{doc.group_id}/{doc.relative_path}",
+                "bundleUrl": f"{public_url}{portal_path}.json?bundle=1",
+            }
+        )
+    return entries
+
+
+def filter_search_results(
+    entries: list[dict[str, Any]], limit: int
+) -> list[dict[str, Any]]:
+    """Removes internal ``/self/`` schemas and trims results to ``limit``.
+
+    Args:
+        entries: Raw search results returned by Sourcemeta One.
+        limit: Maximum number of results to return.
+
+    Returns:
+        Filtered list containing only non-internal schema entries.
+    """
+    filtered = [
+        item
+        for item in entries
+        if isinstance(item, dict)
+        and not str(item.get("path", "")).startswith("/self/")
+    ]
+    return filtered[:limit]
+
+
+def proxy_filtered_search(
+    server_port: int, query_string: str, timeout: float = 5.0
+) -> tuple[int, str, bytes]:
+    """Proxies ``/self/v1/api/search`` while stripping internal ``/self/`` hits.
+
+    Requests ``limit=100`` from the local Sourcemeta One server so internal
+    ``/self/`` schemas never crowd out corporate results, then filters out
+    ``/self/*`` entries and slices back to the caller's requested limit.
+
+    Args:
+        server_port: Local port where ``sourcemeta-one-server`` listens.
+        query_string: Raw URL query string (without leading ``?``).
+        timeout: HTTP timeout in seconds.
+
+    Returns:
+        Tuple of ``(status_code, content_type, response_body_bytes)``.
+    """
+    params = urllib.parse.parse_qs(query_string, keep_blank_values=True)
+    requested_limit = 10
+    upstream_params: list[tuple[str, str]] = []
+    valid_limit = True
+    for key, values in params.items():
+        if key == "limit" and len(values) == 1:
+            try:
+                parsed_limit = int(values[0])
+            except ValueError:
+                valid_limit = False
+                upstream_params.append((key, values[0]))
+                continue
+            if 1 <= parsed_limit <= 100:
+                requested_limit = parsed_limit
+            else:
+                valid_limit = False
+                upstream_params.append((key, values[0]))
+        else:
+            for val in values:
+                upstream_params.append((key, val))
+
+    if valid_limit:
+        upstream_params.append(("limit", "100"))
+
+    encoded = urllib.parse.urlencode(upstream_params)
+    url = f"http://127.0.0.1:{server_port}/self/v1/api/search"
+    if encoded:
+        url = f"{url}?{encoded}"
+
+    req = urllib.request.Request(
+        url, headers={"Accept": "application/json"}, method="GET"
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            ctype = resp.headers.get("Content-Type", "application/json")
+            status = resp.status
+    except urllib.error.HTTPError as exc:
+        return (
+            exc.code,
+            exc.headers.get("Content-Type", "application/problem+json"),
+            exc.read(),
+        )
+    except Exception as exc:  # noqa: BLE001
+        err_body = json.dumps(
+            {"title": "Search Unavailable", "status": 502, "detail": str(exc)}
+        ).encode("utf-8")
+        return 502, "application/problem+json", err_body
+
+    if status != 200:
+        return status, ctype, raw
+
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return status, ctype, raw
+
+    if isinstance(parsed, list):
+        cleaned = filter_search_results(parsed, requested_limit)
+        return (
+            200,
+            "application/json",
+            json.dumps(cleaned, ensure_ascii=False).encode("utf-8"),
+        )
+    return status, ctype, raw
 
 
 def format_metrics(state: SyncState, server_up: bool) -> str:
@@ -1296,15 +1439,25 @@ def make_admin_server(controller: SyncController) -> ThreadingHTTPServer:
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-        def _send(self, status: int, content_type: str, body: bytes) -> None:
+        def _send(
+            self,
+            status: int,
+            content_type: str,
+            body: bytes,
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
+            if extra_headers:
+                for header_name, header_val in extra_headers.items():
+                    self.send_header(header_name, header_val)
             self.end_headers()
             self.wfile.write(body)
 
         def do_GET(self) -> None:  # noqa: N802
-            path = urllib.parse.urlsplit(self.path).path
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path
             if path == "/healthz":
                 self._send(200, "application/json", b'{"status":"ok"}\n')
                 return
@@ -1318,6 +1471,35 @@ def make_admin_server(controller: SyncController) -> ThreadingHTTPServer:
                     + b"\n"
                 )
                 self._send(code, "application/json", body)
+                return
+            if path == "/search-proxy":
+                status, ctype, body = proxy_filtered_search(
+                    controller.config.server_port, parsed.query
+                )
+                self._send(
+                    status,
+                    ctype,
+                    body,
+                    extra_headers={"Access-Control-Allow-Origin": "*"},
+                )
+                return
+            if path == "/catalog":
+                with controller.state.lock:
+                    payload = {
+                        "publicUrl": controller.config.public_url,
+                        "snapshotSha256": controller.state.snapshot_sha256,
+                        "collections": list(controller.state.collections),
+                        "schemas": list(controller.state.catalog_entries),
+                    }
+                self._send(
+                    200,
+                    "application/json",
+                    (json.dumps(payload, indent=2) + "\n").encode("utf-8"),
+                    extra_headers={
+                        "Access-Control-Allow-Origin": "*",
+                        "Cache-Control": "public, max-age=30",
+                    },
+                )
                 return
             if path == "/status":
                 server_up = controller.supervisor.is_healthy()
