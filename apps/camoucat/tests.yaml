@@ -1,0 +1,42 @@
+port:
+  tcp:3000:
+    listening: true
+
+command:
+  camoucat-version:
+    exec: camoucat version
+    exit-status: 0
+    stdout:
+      - "Camoucat"
+      - "Installed"
+  playwright-ws-smoke:
+    exec: >-
+      node -e '
+      import("playwright-core").then(async ({ firefox }) => {
+        const browser = await firefox.connect("ws://127.0.0.1:3000/camoucat");
+        try {
+          const context = await browser.newContext();
+          const page = await context.newPage();
+          await page.goto("data:text/html,<title>Camoucat OK</title><h1>Ready</h1>");
+          const result = await page.evaluate(() => ({
+            title: document.title,
+            webdriver: navigator.webdriver,
+          }));
+          if (result.title !== "Camoucat OK" || result.webdriver !== false) {
+            throw new Error("Unexpected result: " + JSON.stringify(result));
+          }
+          console.log("OK", JSON.stringify(result));
+          await context.close();
+        } finally {
+          await browser.close();
+        }
+      }).catch((err) => {
+        console.error(err);
+        process.exit(1);
+      });
+      '
+    exit-status: 0
+    timeout: 60000
+    stdout:
+      - "OK"
+      - '"webdriver":false'
